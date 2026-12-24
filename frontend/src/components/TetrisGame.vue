@@ -2,6 +2,7 @@
   <div class="tetris-container">
     <h2>Vue Tetris Client</h2>
     <p>Status: {{ connectionStatus }}</p>
+    <p v-if="serverError" role="alert">{{ serverError }}</p>
     <canvas
       ref="gameCanvas"
       :width="canvasWidth"
@@ -9,6 +10,13 @@
       class="game-board"
     ></canvas>
     <p v-if="score !== null">Score: {{ score }}</p>
+    <p>Lines: {{ lines }} · Pieces: {{ pieces }} · Return: {{ totalReward.toFixed(1) }}</p>
+    <label>Checkpoint
+      <select :value="selectedModel" @change="selectModel($event.target.value)">
+        <option v-for="model in models" :key="model.id" :value="model.id">{{ model.name }}</option>
+      </select>
+    </label>
+    <p v-if="algorithm">{{ algorithm.toUpperCase() }} · {{ experiment }}</p>
     <p v-if="isGameOver" class="game-over-text">GAME OVER</p>
     <button @click="sendAction('restart')">Restart</button>
     <br />
@@ -40,10 +48,18 @@
   const gameCanvas = ref(null); // Template ref for the canvas
   const ctx = ref(null); // Canvas rendering context
   const isConnected = ref(false);
+  const serverError = ref('');
   const board = ref([]); // 2D array representing the game board
   const currentPiece = ref(null); // Info about the falling piece
   const pieceQueue = ref([]); // Queue of upcoming pieces
   const score = ref(0);
+  const lines = ref(0);
+  const pieces = ref(0);
+  const totalReward = ref(0);
+  const models = ref([]);
+  const selectedModel = ref(0);
+  const algorithm = ref(null);
+  const experiment = ref('');
   const isGameOver = ref(false);
   const boardWidth = ref(10); // Default, will be updated from backend
   const boardHeight = ref(20); // Default, will be updated from backend
@@ -167,7 +183,19 @@
     });
   
     // Listen for game state updates from the backend
+    socket.on('game_error', (error) => {
+      serverError.value = error.message;
+    });
+
     socket.on('game_update', (gameState) => {
+      if (gameState.mode) mode.value = gameState.mode;
+      lines.value = gameState.lines_cleared || 0;
+      pieces.value = gameState.pieces || 0;
+      totalReward.value = gameState.total_reward || 0;
+      models.value = gameState.models || [];
+      selectedModel.value = gameState.selected_model || 0;
+      algorithm.value = gameState.algorithm;
+      experiment.value = `${gameState.observation} / ${gameState.actions} / ${gameState.reward_mode}`;
       // console.log('Game state update received:', gameState); // Debugging
       board.value = gameState.board || [];
       currentPiece.value = gameState.current_piece || null;
@@ -203,9 +231,16 @@
   }
 
   function changeMode() {
+    serverError.value = '';
     mode.value = mode.value == 'player' ? 'bot' : 'player';
     console.log("Changing mode to: " + mode.value);
     socket.emit('player_action', { action: 'change_mode', mode: mode.value });
+  }
+
+  function selectModel(value) {
+    if (!socket || !isConnected.value) return;
+    serverError.value = '';
+    socket.emit('player_action', { action: 'select_model', model_id: Number(value) });
   }
 
   // Takes in event.key and gets respective action

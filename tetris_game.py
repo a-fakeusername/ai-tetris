@@ -1,11 +1,10 @@
 import random
+from dataclasses import dataclass, asdict
 import sys
-import time
 import os
 from dotenv import load_dotenv
 
 import gymnasium as gym
-from stable_baselines3 import PPO
 import numpy as np
 
 load_dotenv()
@@ -22,12 +21,42 @@ PIECE_ORDER = ['I', 'O', 'T', 'S', 'Z', 'J', 'L']
 ROTATIONS = ['no_op', 'rotate', 'rotate_180', 'rotate_reverse']
 PIECE_INDEXES = {piece: i for i, piece in enumerate(PIECE_ORDER)}
 
+# One RL decision places a piece, so survival cannot be farmed by waiting.
+RL_SURVIVAL_REWARD = 1.0
+RL_SHAPING_LIMIT = 0.5
+RL_LINE_REWARD = 2.0
+RL_TOP_OUT_PENALTY = 5.0
+
 HIGH_COL_THRESHOLD = .4 # Height threshold for high columns
 LOOK_AHEAD = 0 # How many pieces to look ahead for heuristics
 NUM_WEIGHTS = 10
 
 SCORE_HISTORY = []
 REWARD_HISTORY = []
+
+
+@dataclass(frozen=True)
+class EnvConfig:
+    """Serialized with each model; defaults preserve existing PPO checkpoints."""
+    observation: str = 'board'
+    actions: str = 'placement'
+    reward: str = 'survival'
+    preview: bool = False
+    gamma: float = .995
+    max_steps: int = 0
+    numeric_board: bool = False
+
+    def __post_init__(self):
+        for name, choices in [('observation', ('board', 'features')),
+                              ('actions', ('placement', 'primitive')),
+                              ('reward', ('survival', 'lines', 'potential'))]:
+            if getattr(self, name) not in choices:
+                raise ValueError(f'{name} must be one of {choices}')
+        if not 0 < self.gamma <= 1 or self.max_steps < 0:
+            raise ValueError('Require 0 < gamma <= 1 and max_steps >= 0')
+
+    def to_dict(self):
+        return asdict(self)
 
 # --- Tetromino Shapes ---
 # Define shapes as matrices (0 = empty, 1 = block)
@@ -85,11 +114,16 @@ for key in TETROMINOES:
         TETROMINOES[key]['rotations'] = get_rotations(TETROMINOES[key]['shape'])
     # Set initial shape to the first rotation
     TETROMINOES[key]['shape'] = TETROMINOES[key]['rotations'][0]
+    TETROMINOES[key]['cells'] = [
+        tuple((r, c) for r, row in enumerate(shape) for c, cell in enumerate(row) if cell)
+        for shape in TETROMINOES[key]['rotations']
+    ]
 
 # --- Helper Functions ---
 def create_empty_board():
     """Creates a new empty game board."""
-    return [[EMPTY_CELL for _ in range(BOARD_WIDTH)] for _ in range(BOARD_HEIGHT)]
+    # Use numpy array for board; dtype=object to allow storing color strings
+    return np.full((BOARD_HEIGHT, BOARD_WIDTH), EMPTY_CELL, dtype=object)
 
 def generate_7bag():
     """Generates a random sequence of tetrominoes in a 7-bag format."""
@@ -118,7 +152,11 @@ def create_new_piece(game):
         #     game.piece_queue.put(piece)
     # piece_type = game.piece_queue.get()
 
-    piece_type = game.rng.choice(PIECE_ORDER) # Pure Random
+    if game.config.preview:
+        piece_type = game.next_piece
+        game.next_piece = game.rng.choice(PIECE_ORDER)
+    else:
+        piece_type = game.rng.choice(PIECE_ORDER) # Independent uniform pieces
     return get_piece_info(piece_type)
 
 def is_valid_position(board, piece, offset_x=0, offset_y=0, rotation_offset=0):
@@ -126,26 +164,19 @@ def is_valid_position(board, piece, offset_x=0, offset_y=0, rotation_offset=0):
     new_x = piece['x'] + offset_x
     new_y = piece['y'] + offset_y
     new_rotation_index = (piece['rotation_index'] + rotation_offset) % len(piece['rotations'])
-    shape_to_check = piece['rotations'][new_rotation_index]
-
-    for r, row in enumerate(shape_to_check):
-        for c, cell in enumerate(row):
-            if cell: # If it's part of the piece shape
-                board_y = new_y + r
-                board_x = new_x + c
-
-                # Check boundaries
-                if not (0 <= board_x < BOARD_WIDTH and 0 <= board_y < BOARD_HEIGHT):
-                    return False
-                # Check collision with existing blocks on the board
-                if board[board_y][board_x] != EMPTY_CELL:
-                    return False
+    for r, c in TETROMINOES[piece['type']]['cells'][new_rotation_index]:
+        board_y = new_y + r
+        board_x = new_x + c
+        if not (0 <= board_x < BOARD_WIDTH and 0 <= board_y < BOARD_HEIGHT):
+            return False
+        if board[board_y, board_x] != EMPTY_CELL:
+            return False
     return True
 
 def freeze_piece(board, piece):
     """Locks the current piece onto the board."""
     shape = piece['shape']
-    color_value = piece['color'] # Store color directly or map to an index if preferred
+    color_value = piece['color'] if board.dtype == object else PIECE_INDEXES[piece['type']] + 1
     for r, row in enumerate(shape):
         for c, cell in enumerate(row):
             if cell:
@@ -153,18 +184,20 @@ def freeze_piece(board, piece):
                 board_x = piece['x'] + c
                 # Prevent writing outside bounds (safety check)
                 if 0 <= board_y < BOARD_HEIGHT and 0 <= board_x < BOARD_WIDTH:
-                    board[board_y][board_x] = color_value # Use color or index
+                    board[board_y, board_x] = color_value # Use color or index
     return board
 
 def clear_lines(board):
     """Checks for completed lines, clears them, and returns the number cleared."""
-    lines_cleared = 0
-    new_board = [row for row in board if any(cell == EMPTY_CELL for cell in row)]
-    lines_cleared = BOARD_HEIGHT - len(new_board)
+    # Rows that are not completely filled (i.e., have at least one EMPTY_CELL)
+    mask = np.any(board == EMPTY_CELL, axis=1)
+    lines_cleared = BOARD_HEIGHT - int(np.count_nonzero(mask))
 
-    # Add new empty lines at the top
-    for _ in range(lines_cleared):
-        new_board.insert(0, [EMPTY_CELL for _ in range(BOARD_WIDTH)])
+    if lines_cleared > 0:
+        empty_rows = np.zeros((lines_cleared, BOARD_WIDTH), dtype=board.dtype)
+        new_board = np.vstack([empty_rows, board[mask]])
+    else:
+        new_board = board
 
     return new_board, lines_cleared
 
@@ -176,49 +209,40 @@ def calculate_speed(level):
 
 def count_holes(board):
     """Counts the number of holes in the board."""
-    holes = 0
-    for c in range(BOARD_WIDTH):
-        has_block = False
-        for r in range(BOARD_HEIGHT):
-            if board[r][c] != EMPTY_CELL:
-                has_block = True
-            elif has_block:
-                holes += 1
-    return holes
+    occupied = board != EMPTY_CELL
+    return int(column_heights(board, occupied).sum() - np.count_nonzero(occupied))
+
+
+def column_heights(board, occupied=None):
+    """Compute the ten column heights with one board scan."""
+    if occupied is None:
+        occupied = board != EMPTY_CELL
+    return np.where(occupied.any(axis=0), BOARD_HEIGHT - occupied.argmax(axis=0), 0)
 
 def count_hole_score(board):
     """Calculates a score based on the number of holes."""
     score = 0
     for c in range(BOARD_WIDTH):
+        col = board[:, c]
         depth = 0
-        for r in range(BOARD_HEIGHT):
-            if board[r][c] == EMPTY_CELL:
+        for cell in col:
+            if cell == EMPTY_CELL:
                 score += depth
-            if board[r][c] != EMPTY_CELL or depth > 0:
+            if cell != EMPTY_CELL or depth > 0:
                 depth += 1
     return score / BOARD_HEIGHT
 
 def calc_max_height(board):
     """Calculates the maximum height of the columns in the board."""
-    max_height = 0
-    for c in range(BOARD_WIDTH):
-        height = 0
-        for r in range(BOARD_HEIGHT):
-            if board[r][c] != EMPTY_CELL:
-                height = BOARD_HEIGHT - r
-                break
-        max_height = max(max_height, height)
-    return max_height
+    return int(column_heights(board).max())
 
 def count_high_columns(board):
     """Counts the number of high columns in the board."""
     high_columns = 0
     for c in range(BOARD_WIDTH):
-        height = 0
-        for r in range(BOARD_HEIGHT):
-            if board[r][c] != EMPTY_CELL:
-                height = BOARD_HEIGHT - r
-                break
+        col = board[:, c]
+        nz = np.where(col != EMPTY_CELL)[0]
+        height = BOARD_HEIGHT - nz[0] if nz.size > 0 else 0
         if height > HIGH_COL_THRESHOLD * BOARD_HEIGHT:
             high_columns += 1
     return high_columns
@@ -227,75 +251,81 @@ def count_high_column_score(board):
     """Calculates a score based on the height of high columns."""
     score = 0
     for c in range(BOARD_WIDTH):
-        height = 0
-        for r in range(BOARD_HEIGHT):
-            if board[r][c] != EMPTY_CELL:
-                height = BOARD_HEIGHT - r
-                break
+        col = board[:, c]
+        nz = np.where(col != EMPTY_CELL)[0]
+        height = BOARD_HEIGHT - nz[0] if nz.size > 0 else 0
         if height > HIGH_COL_THRESHOLD * BOARD_HEIGHT:
             score += (height - (HIGH_COL_THRESHOLD * BOARD_HEIGHT)) / (BOARD_HEIGHT - (HIGH_COL_THRESHOLD * BOARD_HEIGHT))
     return score
 
 def count_uneven_height(board):
     """Calculates the uneven height score based on column heights."""
-    heights = [0] * BOARD_WIDTH
-    for c in range(BOARD_WIDTH):
-        height = 0
-        for r in range(BOARD_HEIGHT):
-            if board[r][c] != EMPTY_CELL:
-                height = BOARD_HEIGHT - r
-                break
-        heights[c] = height
-    
-    uneven_height = 0
-    for i in range(1, BOARD_WIDTH):
-        uneven_height += heights[i]
-    return uneven_height
+    return int(np.abs(np.diff(column_heights(board))).sum())
 
 class TetrisGame(gym.Env):
-    def __init__(self, sid=0, seed=time.time(), weights=[1/4, 1/2, 1/2, 4, 1/4, 1, 1/10, 1, 1, 1]):
+    def __init__(self, sid=0, seed=None, weights=None, model_type=None, record_history=True, config=None):
         super().__init__()
         self.sid = sid
         self.mode = 'player'
-        self.weights = weights
+        self.weights = list(weights) if weights is not None else [1/4, 1/2, 1/2, 4, 1/4, 1, 1/10, 1, 1, 1]
+        self.config = config if isinstance(config, EnvConfig) else EnvConfig(**(config or {}))
+        self.model_type = MODEL_TYPE if model_type is None else model_type
+        self.record_history = record_history
         self.rng = random.Random(seed)
+        self.num_games = 0
         self.reset()
-        if MODEL_TYPE == 'RL':
-            # Heights, piece, extra 4
-            self.observation_space = gym.spaces.Box(low=0, high=BOARD_HEIGHT * BOARD_WIDTH, shape=(BOARD_WIDTH + len(PIECE_ORDER) + 4,), dtype=np.float32)
-            # rotation, X position + 5 [-5, 4], slide pos + 2 [-2, 2], slide rotate
-            self.action_space = gym.spaces.MultiDiscrete([4, 10])
+        if self.model_type == 'RL':
+            # Occupancy retains cavities hidden by heights; all inputs are [0, 1].
+            self.observation_space = gym.spaces.Box(
+                low=0, high=1, shape=((200 if self.config.observation == 'board' else 0)
+                                     + 27 + 7 * self.config.preview
+                                     + 6 * (self.config.actions == 'primitive'),),
+                dtype=np.float32)
+            # Joint distribution can learn rotation-dependent column preferences.
+            # action = rotation * BOARD_WIDTH + leftmost occupied column.
+            self.action_space = gym.spaces.Discrete(40 if self.config.actions == 'placement' else 8)
 
-    def _get_obs(self):
+    def _get_obs(self, heights=None):
         """Returns the current observation of the game."""
+        if self.model_type == 'RL':
+            occupied = self.board != EMPTY_CELL
+            if heights is None:
+                heights = column_heights(self.board, occupied)
+            holes = heights - occupied.sum(axis=0)
+            piece = np.zeros(7, dtype=np.float32)
+            if self.current_piece:
+                piece[PIECE_INDEXES[self.current_piece['type']]] = 1
+            parts = [occupied.ravel()] if self.config.observation == 'board' else []
+            parts.extend((heights / BOARD_HEIGHT, holes / BOARD_HEIGHT))
+            if self.config.preview:
+                preview = np.zeros(7, dtype=np.float32)
+                preview[PIECE_INDEXES[self.next_piece]] = 1
+                parts.append(preview)
+            if self.config.actions == 'primitive':
+                pose = np.zeros(6, dtype=np.float32)
+                if self.current_piece:
+                    pose[:2] = [(self.current_piece['x'] + 4) / 14, self.current_piece['y'] / 20]
+                    pose[2 + self.current_piece['rotation_index']] = 1
+                parts.append(pose)
+            # Keep current piece last for the rotation-exploration policy.
+            parts.append(piece)
+            return np.concatenate(parts).astype(np.float32)
         # Convert board and piece to binary representation
-        piece = PIECE_INDEXES[self.current_piece['type']] if self.current_piece else len(PIECE_ORDER)
-        height_obs = [0] * BOARD_WIDTH
-        # One-hot encoding of piece type
-        total_height = 0
-        max_height = 0
-        for c in range(BOARD_WIDTH):
-            height = 0
-            for r in range(BOARD_HEIGHT):
-                if self.board[r][c] != EMPTY_CELL:
-                    height = BOARD_HEIGHT - r
-                    break
-            height_obs[c] = height
-            total_height += height
-            max_height = max(max_height, height)
-
-        obs: list[float] = height_obs
-        piece_one_hot = [0] * len(PIECE_ORDER)
-        if piece < len(PIECE_ORDER):
-            piece_one_hot[piece] = 1
-        obs.extend(piece_one_hot)
-        obs.extend([count_holes(self.board), count_uneven_height(self.board), total_height, max_height])
+        piece = PIECE_INDEXES[self.current_piece['type']] if self.current_piece else len(PIECE_ORDER) # piece is len(PIECE_ORDER) if doesn't exist
+        obs = np.empty(BOARD_WIDTH + 1, dtype=np.int32)
+        obs[:BOARD_WIDTH] = column_heights(self.board) if heights is None else heights
+        obs[-1] = piece
         return obs
     
     def reset(self, seed=None, options=None):
         super().reset(seed=seed, options=options)
+        if seed is not None:
+            self.rng.seed(seed)
         """Resets the game state."""
-        self.board = create_empty_board()
+        self.board = (np.zeros((20, 10), dtype=np.uint8) if self.config.numeric_board
+                      else create_empty_board())
+        self.elapsed_steps = 0
+        self.truncated = False
         self.score = 0
         self.total_reward = 0
         self.prev_board_reward = 0
@@ -305,6 +335,7 @@ class TetrisGame(gym.Env):
         self.lines_cleared = 0
         self.pieces = 0
         # self.piece_queue = Queue()
+        self.next_piece = self.rng.choice(PIECE_ORDER) if self.config.preview else None
         self.current_piece = create_new_piece(self)
 
         observation = self._get_obs()
@@ -324,7 +355,10 @@ class TetrisGame(gym.Env):
             } if self.current_piece else None,
             "score": self.score,
             "lines_cleared": self.lines_cleared,
-            "is_game_over": self.is_game_over,
+            "pieces": self.pieces,
+            "total_reward": self.total_reward,
+            "next_piece": self.next_piece,
+            "is_game_over": self.is_game_over or self.truncated,
             "board_width": BOARD_WIDTH,
             "board_height": BOARD_HEIGHT
             # Optional: Add next_piece preview
@@ -334,7 +368,8 @@ class TetrisGame(gym.Env):
         """Returns additional game info."""
         return {
             'score': self.score,
-            'lines_cleared': self.lines_cleared
+            'lines_cleared': self.lines_cleared,
+            'pieces': self.pieces
         }
 
     def move(self, dx, dy):
@@ -382,10 +417,8 @@ class TetrisGame(gym.Env):
                 self.is_game_over = True
                 self.game_active = False # Stop the loop
                 self.current_piece = None # No more falling piece
+                self.num_games += 1
                 # print(f"Game Over for SID: {self.sid}. Final Score: {self.score}")
-                if MODEL_TYPE == 'RL':
-                    SCORE_HISTORY.append(self.score) # Store score history
-                    REWARD_HISTORY.append(self.total_reward) # Store reward history
                 return False, True
             return True, True
 
@@ -393,7 +426,7 @@ class TetrisGame(gym.Env):
     def get_board_reward(self):
         reward = 0
 
-        if MODEL_TYPE == 'HEURISTIC':
+        if self.model_type == 'HEURISTIC':
             # Negative reward for holes
             reward += -count_hole_score(self.board) * self.weights[0] - count_holes(self.board) * self.weights[1]
             # Negative reward for high columns
@@ -415,14 +448,112 @@ class TetrisGame(gym.Env):
 
         return reward
 
+    @staticmethod
+    def _rl_board_cost(board, heights):
+        holes = int(heights.sum() - np.count_nonzero(board))
+        return (0.05 * float(heights.sum()) + 0.5 * holes
+                + 0.05 * float(np.abs(np.diff(heights)).sum()))
+
+    def _step_rl(self, action, callback=None):
+        """One placement per decision; no gravity ticks or horizontal move loops.
+
+        Rotations are positioned above the selected column and dropped vertically.
+        This placement abstraction excludes slides/tucks. Columns beyond the right
+        edge clamp to the last fitting column; symmetric rotations may alias.
+        Old MultiDiscrete checkpoints are intentionally incompatible.
+        """
+        if self.is_game_over or self.truncated:
+            raise RuntimeError('Call reset() before stepping a terminal environment')
+        if not self.action_space.contains(action):
+            raise ValueError('RL action must be an integer in [0, 39]')
+        rotation, column = divmod(int(action), BOARD_WIDTH)
+        piece = self.current_piece
+        rotation %= len(piece['rotations'])
+        cells = TETROMINOES[piece['type']]['cells'][rotation]
+        min_col = min(c for r, c in cells)
+        max_col = max(c for r, c in cells)
+        min_row = min(r for r, c in cells)
+        x = min(column, BOARD_WIDTH - (max_col - min_col + 1)) - min_col
+        heights = column_heights(self.board)
+        old_cost = self._rl_board_cost(self.board, heights)
+        y = min(BOARD_HEIGHT - int(heights[x + c]) - 1 - r for r, c in cells)
+        cleared = 0
+        if y + min_row < 0:
+            self.is_game_over = True
+        else:
+            piece.update(rotation_index=rotation, shape=piece['rotations'][rotation], x=x, y=y)
+            freeze_piece(self.board, piece)
+            self.pieces += 1
+            self.board, cleared = clear_lines(self.board)
+            self.score += LINE_SCORES.get(cleared, 0) * (self.lines_cleared // 10 + 1)
+            self.lines_cleared += cleared
+            self.current_piece = create_new_piece(self)
+            if not is_valid_position(self.board, self.current_piece):
+                self.is_game_over = True
+        heights = column_heights(self.board)
+        return self._finish_rl(old_cost, cleared, heights, True, callback)
+
+    def _finish_rl(self, old_cost, cleared, heights, locked, callback):
+        """Survival/line bonuses require locks; potential shaping uses every transition."""
+        # Unbounded damage costs made dying cheaper than continuing to play.
+        # Every nonterminal placement now earns >= 0.5 before line bonuses.
+        # Do not give survival/shaping bonuses for a fatal or rejected placement.
+        if self.is_game_over:
+            placement_reward = -RL_TOP_OUT_PENALTY
+        elif locked:
+            improvement = old_cost - self._rl_board_cost(self.board, heights)
+            placement_reward = RL_SURVIVAL_REWARD + float(np.clip(
+                improvement, -RL_SHAPING_LIMIT, RL_SHAPING_LIMIT))
+        else:
+            placement_reward = 0.0
+        reward = float(RL_LINE_REWARD * cleared + placement_reward)
+        if self.config.reward == 'lines':
+            reward = float(cleared)
+        elif self.config.reward == 'potential':
+            # Phi = -cost. Terminal potential is zero; truncations bootstrap.
+            new_cost = 0 if self.is_game_over else self._rl_board_cost(self.board, heights)
+            reward = float(cleared + old_cost - self.config.gamma * new_cost)
+        self.total_reward += reward
+        self.elapsed_steps += 1
+        self.truncated = bool(self.config.max_steps and self.elapsed_steps >= self.config.max_steps
+                              and not self.is_game_over)
+        if self.truncated:
+            self.game_active = False
+        if self.is_game_over:
+            self.current_piece = None
+            self.game_active = False
+            if self.config.actions == 'placement':
+                self.num_games += 1
+            if self.record_history:
+                SCORE_HISTORY.append(self.score)
+                REWARD_HISTORY.append(self.total_reward)
+        if callback:
+            callback(self)
+        return self._get_obs(heights), reward, self.is_game_over, self.truncated, self._get_info()
+
+    def _step_primitive(self, action, callback=None):
+        if self.is_game_over or self.truncated:
+            raise RuntimeError('Call reset() before stepping a terminal environment')
+        if not self.action_space.contains(action):
+            raise ValueError('Primitive action must be an integer in [0, 7]')
+        old_cost = self._rl_board_cost(self.board, column_heights(self.board))
+        before_pieces, before_lines = self.pieces, self.lines_cleared
+        self.do_action(POSSIBLE_ACTIONS[int(action)])
+        # Exactly one gravity tick unless the action already locked a piece.
+        if self.pieces == before_pieces and not self.is_game_over:
+            self.game_step()
+        return self._finish_rl(old_cost, self.lines_cleared - before_lines,
+                               column_heights(self.board), self.pieces > before_pieces, callback)
+
     # Function that the model calls to train
     def step(self, action, callback=None):
+        if self.model_type == 'RL':
+            return (self._step_rl(action, callback) if self.config.actions == 'placement'
+                    else self._step_primitive(action, callback))
         reward = 0
 
         old_score = self.score
         old_lines = self.lines_cleared
-        old_holes = count_holes(self.board)
-        old_max_height = calc_max_height(self.board)
 
         rot = action[0]
         x_pos = action[1] - 5
@@ -481,12 +612,13 @@ class TetrisGame(gym.Env):
             
 
         if self.is_game_over:
-            if MODEL_TYPE == 'RL':
-                reward = -10000
+            if self.model_type == 'RL':
+                reward = -1000
             else:
                 reward = -10 * self.weights[5] # Large negative reward for game over
         
-        if MODEL_TYPE == 'HEURISTIC':
+        heights = None
+        if self.model_type == 'HEURISTIC':
             reward += min((self.score - old_score) * self.weights[6] / 100, self.weights[7] * 10)  # Reward for score increase
             reward += (self.lines_cleared - old_lines) ** 2 * self.weights[8] # Reward for lines cleared
             reward += 1 # Small reward for each tick survived
@@ -496,14 +628,16 @@ class TetrisGame(gym.Env):
             # reward += (self.lines_cleared - old_lines) * 50 # Reward for lines cleared
 
             lines_cleared = self.lines_cleared - old_lines
-            if lines_cleared == 1: reward += 100
-            elif lines_cleared == 2: reward += 300
-            elif lines_cleared == 3: reward += 900
-            elif lines_cleared == 4: reward += 3000
+            if lines_cleared == 1: reward += 1
+            elif lines_cleared == 2: reward += 4
+            elif lines_cleared == 3: reward += 9
+            elif lines_cleared == 4: reward += 20
 
             # reward += 1 # Small reward for each tick survived
-            reward -= max(0, count_holes(self.board) - old_holes) * 30 # Negative reward for new holes
-            reward -= max(0, calc_max_height(self.board) - old_max_height) * 5 # Negative reward for increased max height
+            occupied = self.board != EMPTY_CELL
+            heights = column_heights(self.board, occupied)
+            reward -= int(heights.sum() - np.count_nonzero(occupied)) * 2
+            reward += 5 - int(heights.max())
             # reward += self.get_board_reward() # Add board heuristics
             # if (self.pieces * 4 >= BOARD_HEIGHT * BOARD_WIDTH / 2):
             #     reward += 1
@@ -516,8 +650,8 @@ class TetrisGame(gym.Env):
             callback(self)
 
         observation = None
-        if MODEL_TYPE == 'RL':
-            observation = self._get_obs()
+        if self.model_type == 'RL':
+            observation = self._get_obs(heights)
         terminated = self.is_game_over
         truncated = False # Not used in this game
         info = self._get_info()
@@ -585,10 +719,15 @@ class TetrisGame(gym.Env):
         return [index // 10, index % 10]
 
     def clone(self):
-        other = TetrisGame(weights=self.weights)
-        other.current_piece = get_piece_info(self.current_piece['type']) if self.current_piece else None
+        other = TetrisGame(weights=self.weights, model_type=self.model_type,
+                           record_history=False, config=self.config)
+        other.current_piece = self.current_piece.copy() if self.current_piece else None
+        other.rng.setstate(self.rng.getstate())
+        other.next_piece = self.next_piece
+        other.elapsed_steps = self.elapsed_steps
+        other.truncated = self.truncated
         other.score = self.score
-        other.board = [row[:] for row in self.board]  # Deep copy of the board
+        other.board = self.board.copy()
         other.lines_cleared = self.lines_cleared
         other.pieces = self.pieces
         other.prev_board_reward = self.prev_board_reward
@@ -624,6 +763,7 @@ class TetrisGame(gym.Env):
         self.board = None # Clear board reference
 
 def simulate(env: TetrisGame, model_file = None):
+    from stable_baselines3 import PPO
     model_file = model_file or "ppo_tetris_custom_net"
     loaded_model = PPO.load(model_file, env=env)
     obs, info = env.reset()
@@ -634,7 +774,7 @@ def simulate(env: TetrisGame, model_file = None):
     for i in range(50):
         action, _states = loaded_model.predict(obs, deterministic=True)
         # action = env.action_space.sample() # Random action
-        print(f"Step {i+1}, Piece: {env.current_piece['type']}\nAction: {f"{action[0]}, {action[1] - 5}"}")
+        print(f"Step {i+1}, Piece: {env.current_piece['type']}\nAction: {action}")
         obs, reward, terminated, truncated, info = env.step(action)
         if terminated or truncated:
             print("Game Over or Truncated!")
@@ -652,4 +792,3 @@ if __name__ == '__main__':
 
     simulate(env, args[1] if len(args) > 1 else None)
     env.close()
-    

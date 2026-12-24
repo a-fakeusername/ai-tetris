@@ -1,110 +1,60 @@
-from tetris_game import TetrisGame, SCORE_HISTORY, REWARD_HISTORY, PIECE_ORDER, BOARD_WIDTH, BOARD_HEIGHT, NUM_WEIGHTS
+import argparse
+import json
+
+from tetris_game import TetrisGame, EnvConfig, SCORE_HISTORY, REWARD_HISTORY, NUM_WEIGHTS
 import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
-import torch
-import torch.nn as nn
-from stable_baselines3 import PPO
-from stable_baselines3.common.vec_env import SubprocVecEnv
-from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.results_plotter import load_results
-from sklearn.linear_model import LinearRegression
-import gymnasium as gym
 import multiprocessing
+from stable_baselines3.common.callbacks import BaseCallback
 
 import os
-from dotenv import load_dotenv
-import sys
-import neat
 import pickle
 import random
-import pygad
+from time import perf_counter
+from pathlib import Path
 
 LOG_DIR = "./logs/"
-os.makedirs(LOG_DIR, exist_ok=True)
 
 # RL Hyperparamaters
-TRAIN_STEPS = 2000000
-ENTROPY = .05
-LEARNING_RATE = 2e-4
+TRAIN_STEPS = 10_000_000
+LOG_INTERVAL = 50_000
+ENTROPY = .01
+LEARNING_RATE = 3e-4
+FINETUNE_LEARNING_RATE = 1e-4
 PLOT_POINTS = 1000  # Number of points to plot in the history
 
 # NEAT Hyperparameters
 GENERATIONS = 200
 
-def display_stat_history():
-    # score_data = pd.Series(SCORE_HISTORY, dtype=int, name='Score')
-    # reward_data = pd.Series(REWARD_HISTORY, dtype=float, name='Reward')
-    results_df = load_results(LOG_DIR)
-    
-    # Check if results were loaded
-    if results_df.empty:
-        print("No results found in log directory.")
-        return
+def display_stat_history(log_dir=LOG_DIR):
+    from stable_baselines3.common.results_plotter import load_results
+    import matplotlib.pyplot as plt
 
-    # 'r' column is the episode reward, 'l' is the episode length, 't' is time
-    reward_data = results_df['r'] # Since your custom reward includes the score, we'll plot 'r' for both.
-
-    print(reward_data.describe())
-    
-    # Limit to fit PLOT_POINTS
-    size = len(reward_data)
-    if size > PLOT_POINTS:
-        mult = size / PLOT_POINTS
-        reward_data = reward_data.groupby(reward_data.index // mult).mean().head(PLOT_POINTS)
-
-        # score_sum = 0
-        # reward_sum = 0
-        # curr = 1
-        # curr_size = 0
-        # for i in range(size):
-        #     score_sum += SCORE_HISTORY[i]
-        #     reward_sum += REWARD_HISTORY[i]
-        #     curr_size += 1
-        #     if i >= curr * size / PLOT_POINTS:
-        #         small_score_history.append(score_sum / curr_size)
-        #         small_reward_history.append(reward_sum / curr_size)
-        #         score_sum = 0
-        #         reward_sum = 0
-        #         curr += 1
-        #         curr_size = 0
-        # reward_data = pd.Series(small_reward_history, dtype=float, name='Reward')
-
-    # plt.figure(figsize=(10, 5))
-    # plt.scatter(score_data.index, score_data.values, alpha=0.5) 
-    # plt.title("Score History")
-
-    # # Reshape data for sklearn
-    # X = np.array(range(len(score_data))).reshape(-1, 1)
-    # y = score_data.values
-    
-    # model = LinearRegression()
-    # model.fit(X, y)
-    
-    # # Generate predictions
-    # y_pred = model.predict(X)
-    # plt.plot(score_data.index, y_pred, color='red', label='Regression Line')
-    # plt.legend()
-    # plt.show()
-
-    # # --------------------
-
-    plt.figure(figsize=(10, 5))
-    plt.scatter(reward_data.index, reward_data.values, alpha=0.5)
-    plt.title("Reward History")
-
-    # Reshape data for sklearn
-    X = np.array(range(len(reward_data))).reshape(-1, 1)
-    y = reward_data.values
-    
-    model = LinearRegression()
-    model.fit(X, y)
-    
-    # Generate predictions
-    y_pred = model.predict(X)
-    plt.plot(reward_data.index, y_pred, color='red', label='Regression Line')
-    plt.legend()
-    plt.show()
+    if log_dir is None:
+        series = {'Score': pd.Series(SCORE_HISTORY), 'Reward': pd.Series(REWARD_HISTORY)}
+    else:
+        results = load_results(log_dir)
+        series = {'Reward': results['r']}
+        if 'score' in results:
+            series['Score'] = results['score']
+        if 'pieces' in results:
+            series['Pieces survived'] = results['pieces']
+        if 'lines_cleared' in results:
+            series['Lines cleared'] = results['lines_cleared']
+    for title, data in series.items():
+        data = data.dropna()
+        if data.empty:
+            continue
+        print(data.describe())
+        if len(data) > PLOT_POINTS:
+            data = data.groupby(np.arange(len(data)) * PLOT_POINTS // len(data)).mean()
+        plt.figure(figsize=(10, 5))
+        plt.scatter(data.index, data.values, alpha=0.5)
+        plt.title(f'{title} History')
+        if len(data) > 1:
+            x = np.arange(len(data))
+            plt.plot(data.index, np.polyval(np.polyfit(x, data.values, 1), x), color='red')
+        plt.show()
 
 def output_to_action(output: list[float]):
     # id = np.argmax(output)
@@ -116,45 +66,196 @@ def output_to_action(output: list[float]):
 
 # -------------------- Reinforcement Learning (using stable_baselines3) --------------------
 
-# Trains and saves the model
-def run_rl(env: TetrisGame, model_file = None, output_file = "ppo_tetris_custom_net"):
-    # Use gpu
-    # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = "cpu"
+class TimestepLogCallback(BaseCallback):
+    """Report at cumulative environment-step milestones across workers and resumes."""
 
-    N_ENVS = multiprocessing.cpu_count() // 2
-    # N_ENVS = 4
-    if N_ENVS > 1:
-        def make_env(rank: int):
-            def _init():
-                env = TetrisGame(seed=rank)
-                return Monitor(env, os.path.join(LOG_DIR, str(rank)), allow_early_resets=True)
-            return _init
-        env = SubprocVecEnv([make_env(rank=i) for i in range(N_ENVS)])
-        print(f"Using {N_ENVS} parallel environments for training.")
-    
+    def __init__(self, interval):
+        super().__init__()
+        self.interval = interval
+        self.last_report = None
+
+    def _on_training_start(self):
+        self.next_report = (self.num_timesteps // self.interval + 1) * self.interval
+
+    def _on_step(self):
+        if self.num_timesteps >= self.next_report:
+            self.model.dump_logs()
+            self.last_report = self.num_timesteps
+            # A vector step can cross a milestone. Keep the next one aligned.
+            self.next_report = (self.num_timesteps // self.interval + 1) * self.interval
+        return True
+
+    def _on_training_end(self):
+        if self.num_timesteps != self.last_report:
+            self.model.dump_logs()
+
+
+def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
+           total_timesteps=TRAIN_STEPS, n_envs=None, vec_env="dummy", n_steps=512,
+           batch_size=256, n_epochs=4, torch_threads=None, seed=0,
+           log_dir=LOG_DIR, plot=True, learning_rate=None, eval_interval=100000,
+           eval_episodes=10, eval_max_pieces=2000, algorithm=None, env_config=None,
+           buffer_size=100000, learning_starts=10000, log_interval=LOG_INTERVAL,
+           save_replay_buffer=False, replay_buffer=None):
+    """Train a registered algorithm on CPU with matching evaluation/playback.
+
+    A supplied environment is used for single-environment training. When loading
+    a checkpoint, retain weights/optimizer state and rollout sizes, but use a
+    conservative fine-tuning rate and rotation-aware exploration. Height-only
+    checkpoints remain incompatible. Evaluation keeps a separate best checkpoint.
+    """
+    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+    from stable_baselines3.common.monitor import Monitor
+    import torch
+    from rl_policy import RotationExplorationPolicy
+    from rl_evaluation import SurvivalEvalCallback
+    from rl_algorithms import ALGORITHMS, checkpoint_path, checkpoint_spec, create_agent, load_agent
+    from stable_baselines3.common.logger import configure
+
+    spec = checkpoint_spec(model_file) if model_file else None
+    if spec and algorithm is not None and algorithm != spec['algorithm']:
+        raise ValueError('Resume algorithm must match checkpoint')
+    algorithm = algorithm or (spec['algorithm'] if spec else 'ppo')
+    if algorithm not in ALGORITHMS:
+        raise ValueError(f'Unknown algorithm: {algorithm}')
+    if env is not None and env_config is not None:
+        supplied_config = env_config if isinstance(env_config, EnvConfig) else EnvConfig(**env_config)
+        if env.config != supplied_config:
+            raise ValueError('Supplied environment and env_config disagree')
+    config = (env.config if env is not None else env_config)
+    if config is None:
+        config = EnvConfig(**spec['env']) if spec else EnvConfig(numeric_board=True)
+    elif not isinstance(config, EnvConfig):
+        config = EnvConfig(**config)
+    if spec and config.to_dict() != spec['env']:
+        raise ValueError('Cannot change environment semantics when resuming a checkpoint')
+
+    if n_envs is None:
+        n_envs = 1 if env is not None else 4
+    if torch_threads is None:
+        torch_threads = 1
+    if n_envs < 1 or torch_threads < 1 or total_timesteps < 1:
+        raise ValueError('n_envs, torch_threads and total_timesteps must be positive')
+    if vec_env not in ('dummy', 'subproc'):
+        raise ValueError("vec_env must be 'dummy' or 'subproc'")
+    if env is not None and n_envs != 1:
+        raise ValueError('Use n_envs=1 with a supplied environment')
+    if env is not None and env.model_type != 'RL':
+        raise ValueError("Supplied environment must use model_type='RL'")
+    if learning_rate is None:
+        learning_rate = FINETUNE_LEARNING_RATE if model_file else LEARNING_RATE
+    if learning_rate <= 0 or eval_interval < 0 or eval_episodes < 1 or eval_max_pieces < 1:
+        raise ValueError('Require positive learning rate/evaluation sizes and nonnegative eval_interval')
+    if not model_file and algorithm == 'ppo' and (n_steps < 1 or n_steps * n_envs < 2 or batch_size < 2 or n_epochs < 1):
+        raise ValueError('PPO requires a rollout and batch size >= 2 and positive n_steps/n_epochs')
+    if n_steps < 1 or batch_size < 1:
+        raise ValueError('n_steps and batch_size must be positive')
+    if buffer_size < 1 or learning_starts < 0 or log_interval < 1:
+        raise ValueError('Invalid buffer size, learning_starts, or log_interval')
+    if algorithm != 'dqn' and (save_replay_buffer or replay_buffer):
+        raise ValueError('Replay buffers are only used by DQN')
+    os.makedirs(log_dir, exist_ok=True)
+    output_file = str(checkpoint_path(output_file).with_suffix(''))
     if model_file:
-        model = PPO.load(model_file, env=env)
-        print("Model loaded from file", model_file)
+        # Neither final candidate nor best-evaluation output may replace the input.
+        source = checkpoint_path(model_file).resolve()
+        while source in (checkpoint_path(output_file).resolve(),
+                         Path(output_file + '_best.zip').resolve()):
+            output_file += '_finetuned'
+
+    def make_env(rank):
+        def init():
+            game = env if env is not None else TetrisGame(
+                seed=seed + rank, model_type='RL', record_history=False, config=config)
+            filename = Path(log_dir) / str(rank)
+            suffix = 0
+            while Path(str(filename) + '.monitor.csv').exists():
+                suffix += 1
+                filename = Path(log_dir) / f'{rank}_{suffix}'
+            return Monitor(game, str(filename), info_keywords=('score', 'lines_cleared', 'pieces'))
+        return init
+
+    previous_threads = torch.get_num_threads()
+    training_env = None
+    logger = None
+    try:
+        # Cap thread coordination costs for the small MLP; expose this for tuning.
+        torch.set_num_threads(torch_threads)
+        vector_class = DummyVecEnv if vec_env == 'dummy' else SubprocVecEnv
+        training_env = vector_class([make_env(rank) for rank in range(n_envs)])
+        training_env.seed(seed)
+        if model_file:
+            overrides = dict(learning_rate=learning_rate)
+            if algorithm == 'ppo':
+                overrides.update(ent_coef=ENTROPY, target_kl=.01)
+                if config.actions == 'placement':
+                    overrides['policy_class'] = RotationExplorationPolicy
+            model = load_agent(model_file, env=training_env, **overrides)
+            if replay_buffer:
+                model.load_replay_buffer(replay_buffer)
+                replay = model.replay_buffer
+                if (replay.n_envs != n_envs or replay.observation_space != training_env.observation_space
+                        or replay.action_space != training_env.action_space
+                        or getattr(replay, 'tetris_spec', model.tetris_spec) != model.tetris_spec):
+                    raise ValueError('Replay buffer must match checkpoint configuration and n_envs')
+            elif algorithm == 'dqn':
+                # Refill replay before optimizer updates when only weights were saved.
+                model.learning_starts = model.num_timesteps + learning_starts
+                print('DQN replay starts empty; use --replay-buffer for replay continuity.')
+            print('Model loaded from file', model_file)
+        else:
+            if replay_buffer:
+                raise ValueError('--replay-buffer requires --model-file')
+            model = create_agent(algorithm, training_env, config,
+                                 learning_rate=learning_rate, seed=seed, n_steps=n_steps,
+                                 batch_size=batch_size, n_epochs=n_epochs,
+                                 buffer_size=buffer_size, learning_starts=learning_starts)
+        logger = configure(log_dir, ['stdout', 'csv'])
+        model.set_logger(logger)
+        Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+        with (Path(log_dir) / 'run.json').open('w', encoding='utf-8') as file:
+            json.dump(dict(algorithm=algorithm, env=config.to_dict(), seed=seed,
+                           n_envs=n_envs, vec_env=vec_env, requested_steps=total_timesteps,
+                           resumed_from=model_file, learning_rate=learning_rate,
+                           n_steps=getattr(model, 'n_steps', None), batch_size=getattr(model, 'batch_size', None),
+                           n_epochs=getattr(model, 'n_epochs', None),
+                           buffer_size=getattr(model, 'buffer_size', None),
+                           learning_starts=getattr(model, 'learning_starts', None),
+                           log_interval=log_interval, eval_interval=eval_interval, eval_episodes=eval_episodes,
+                           eval_max_pieces=eval_max_pieces, output_file=output_file,
+                           torch_threads=torch_threads), file, indent=2)
+        print(f'Training with {n_envs} {vec_env} environments')
+        print(f'Final candidate: {output_file}.zip')
+        callback = SurvivalEvalCallback(output_file, log_dir, eval_interval,
+                                        eval_episodes, eval_max_pieces) if eval_interval else None
+        # Run evaluation first so its metrics are available in the same table.
+        callbacks = [callback] if callback is not None else []
+        callbacks.append(TimestepLogCallback(log_interval))
+        training_started = perf_counter()
+        model.learn(total_timesteps=total_timesteps, reset_num_timesteps=model_file is None,
+                    log_interval=None, callback=callbacks)
+        training_seconds = perf_counter() - training_started
+        model.save(output_file)
+        if save_replay_buffer:
+            model.replay_buffer.tetris_spec = model.tetris_spec
+            model.save_replay_buffer(output_file + '_replay.pkl')
+    finally:
+        if training_env is not None:
+            training_env.close()
+        if logger is not None:
+            logger.close()
+        torch.set_num_threads(previous_threads)
+    print(f'RL training finished in {training_seconds:.1f} seconds')
+    if callback is not None:
+        for label, result in [('Best', callback.best), ('Most recent', callback.latest)]:
+            print(f"{label} evaluation: {result['mean_pieces']:.1f} pieces, "
+                  f"{result['mean_lines']:.1f} lines "
+                  f"(timestep {result['timesteps']})")
     else:
-        policy_kwargs = dict(
-            net_arch=[64, 64],
-            activation_fn=nn.ReLU
-        )
-        model = PPO('MlpPolicy', env, policy_kwargs=policy_kwargs, ent_coef=ENTROPY, learning_rate=LEARNING_RATE, gamma=.99, verbose=1, device=device,      n_steps=2048, batch_size=128, n_epochs=10, clip_range=0.2, gae_lambda=0.95,
-        )
-    
-    # tensorboard_log="./ppo_tetris_tensorboard/", if want logging
-
-    print("Training Started")
-
-    # Train the model
-    model.learn(total_timesteps=TRAIN_STEPS)
-
-    # Save the model
-    model.save(output_file)
-
-    display_stat_history()
+        print('Best and most recent evaluation results unavailable (evaluation disabled)')
+    if plot:
+        display_stat_history(log_dir)
+    return model
 
 # -------------------- Evolutionary Neural Network (using NEAT) --------------------
 
@@ -168,6 +269,7 @@ def eval_genomes(genomes, config):
     `genomes` is a list of (genome_id, genome) tuples.
     `config` is the NEAT configuration object.
     """
+    import neat
     global gen
     gen += 1
     global rng
@@ -221,6 +323,7 @@ def eval_genomes(genomes, config):
     print(data.describe())
 
 def run_neat(config_file):
+    import neat
     # Load configuration.
     config = neat.Config(neat.DefaultGenome, neat.DefaultReproduction,
                          neat.DefaultSpeciesSet, neat.DefaultStagnation,
@@ -237,12 +340,12 @@ def run_neat(config_file):
     with open("last_genome.pkl", "wb") as output_file:
         pickle.dump(winner, output_file)
 
-    display_stat_history()
+    display_stat_history(None)
 
 # -------------------- Genetic Algorithm on Heuristics (using PyGAD) --------------------
 
-def eval_pygad(ga_instance: pygad.GA, weights, solution_idx):
-    env = TetrisGame(weights=weights, seed=rng.randrange(0, 1000000000))
+def eval_pygad(ga_instance, weights, solution_idx):
+    env = TetrisGame(weights=weights, seed=rng.randrange(0, 1000000000), model_type='HEURISTIC')
     # --- Run multiple episodes for more stable fitness ---
     num_episodes = 5 # Average fitness over a few episodes
     episode_rewards = []
@@ -268,7 +371,7 @@ def eval_pygad(ga_instance: pygad.GA, weights, solution_idx):
     env.close()
     return np.median(episode_rewards)  # Return the average reward as fitness
 
-def print_pygad_generation(ga_instance: pygad.GA):
+def print_pygad_generation(ga_instance):
     print(f"Generation = {ga_instance.generations_completed}")
 
     # Get fitness values of the last generation
@@ -283,6 +386,7 @@ def print_pygad_generation(ga_instance: pygad.GA):
     print("------------------------------") # Separator
 
 def run_pygad():
+    import pygad
     # PyGAD training on heuristic weights
     # Configure the GA parameters
     ga_instance = pygad.GA(num_generations=50,
@@ -313,25 +417,70 @@ def run_pygad():
     print("Fitness of the best solution: ", ga_instance.best_solutions_fitness[index])
     with open("best_weights.txt", "w") as f:
         f.write(" ".join(map(str, solution)))
-    display_stat_history()
+    display_stat_history(None)
 
-if __name__ == "__main__":
-    # Create the environment
-    env = TetrisGame()
-    
-    model_type = os.environ.get("MODEL")
-    print(model_type)
+def parse_args(argv=None):
+    """Parse command-line options for training a Tetris agent."""
+    parser = argparse.ArgumentParser(description='Train a Tetris agent')
+    parser.add_argument('--model-file', help='Checkpoint to load for fine-tuning')
+    parser.add_argument('--algorithm', choices=['ppo', 'a2c', 'dqn'], default=None)
+    parser.add_argument('--observation', choices=['board', 'features'], default=None)
+    parser.add_argument('--actions', choices=['placement', 'primitive'], default=None)
+    parser.add_argument('--reward', choices=['survival', 'lines', 'potential'], default=None)
+    parser.add_argument('--preview', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--gamma', type=float, default=None)
+    parser.add_argument('--max-steps', type=int, default=None)
+    parser.add_argument('--buffer-size', type=int, default=100000)
+    parser.add_argument('--learning-starts', type=int, default=10000)
+    parser.add_argument('--save-replay-buffer', action='store_true')
+    parser.add_argument('--replay-buffer')
+    parser.add_argument('--log-interval', type=int, default=LOG_INTERVAL,
+                        help='Progress table interval in total environment timesteps (default: 50000)')
+    parser.add_argument('--output-file', default='rl_model',
+                        help='Path to save the trained model')
+    parser.add_argument('--model', choices=['RL', 'HEURISTIC'], default=os.environ.get('MODEL', 'RL'))
+    parser.add_argument('--timesteps', type=int, default=TRAIN_STEPS)
+    parser.add_argument('--n-envs', type=int, default=4)
+    parser.add_argument('--vec-env', choices=['dummy', 'subproc'], default='dummy')
+    parser.add_argument('--n-steps', type=int, default=512)
+    parser.add_argument('--batch-size', type=int, default=256)
+    parser.add_argument('--n-epochs', type=int, default=4)
+    parser.add_argument('--torch-threads', type=int, default=None)
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--learning-rate', type=float, default=None)
+    parser.add_argument('--eval-interval', type=int, default=100000,
+                        help='Evaluation frequency in timesteps; 0 disables evaluation')
+    parser.add_argument('--eval-episodes', type=int, default=10)
+    parser.add_argument('--eval-max-pieces', type=int, default=2000)
+    parser.add_argument('--log-dir', default=LOG_DIR)
+    parser.add_argument('--no-plot', action='store_true')
+    return parser.parse_args(argv)
 
-    if model_type == 'RL':
-        # Reinforcement Learning training
-        args = sys.argv[1:]
-        # Train the model
-        run_rl(env, model_file=(args[0] if len(args) >= 1 else None), output_file=(args[1] if len(args) >= 2 else "ppo_tetris_custom_net"))
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.model == 'RL':
+        from rl_algorithms import checkpoint_spec
+        config = (checkpoint_spec(args.model_file)['env'] if args.model_file
+                  else EnvConfig(numeric_board=True).to_dict())
+        for key in ('observation', 'actions', 'reward', 'preview', 'gamma', 'max_steps'):
+            value = getattr(args, key)
+            if value is not None:
+                config[key] = value
+        run_rl(model_file=args.model_file, output_file=args.output_file,
+               algorithm=args.algorithm, env_config=config, buffer_size=args.buffer_size,
+               learning_starts=args.learning_starts, log_interval=args.log_interval,
+               save_replay_buffer=args.save_replay_buffer, replay_buffer=args.replay_buffer,
+               total_timesteps=args.timesteps, n_envs=args.n_envs, vec_env=args.vec_env,
+               n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=args.n_epochs,
+               torch_threads=args.torch_threads, seed=args.seed,
+               log_dir=args.log_dir, plot=not args.no_plot, learning_rate=args.learning_rate,
+               eval_interval=args.eval_interval, eval_episodes=args.eval_episodes,
+               eval_max_pieces=args.eval_max_pieces)
     else:
-        # PyGAD training with heuristics
         run_pygad()
 
-    # NEAT training with genomes
-    # local_dir = os.path.dirname(__file__)
-    # config_path = os.path.join(local_dir, 'config-feedforward.txt')
-    # run_neat(config_path)
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    main()
