@@ -59,10 +59,10 @@ class DQfDTests(unittest.TestCase):
     def test_cli(self):
         with tempfile.TemporaryDirectory() as folder, chdir(folder):
             main(['--algorithm', 'dqfd', '--timesteps', '18', '--pretrain-steps', '12',
-                  '--pretrain-fast', '--pretrain-exploration', '0.5',
+                  '--pretrain-fast', '--pretrain-exploration', '1', '--pretrain-exploration-growing',
                   '--n-envs', '2', '--n-epochs', '2', '--batch-size', '4', '--buffer-size', '8',
                   '--reward', 'potential', '--eval-interval', '0', '--no-plot', '--save-replay-buffer'])
-            name = 'dqfd_pot_18_pre12_fast_explore0.5'
+            name = 'dqfd_pot_18_pre12_fast_explore1_growing'
             meta = json.loads(Path('logs', name, 'run.json').read_text())
             self.assertTrue(meta['pretrain_fast'])
             self.assertEqual(meta['learning_starts'], 0)
@@ -81,6 +81,8 @@ class DQfDTests(unittest.TestCase):
             self.assertTrue(model.replay_buffer.full)
             self.assertEqual(model.replay_buffer.demonstrations[0].size(), 12)
             demo = model.replay_buffer.demonstrations[0]
+            self.assertTrue(demo.expert_mask[0])
+            self.assertFalse(demo.expert_mask[-1])
             self.assertTrue(demo.expert_mask.any() and not demo.expert_mask.all())
             batch, samples = model.replay_buffer.draw(32, .99, demos_only=True)
             np.testing.assert_array_equal(batch[-2].numpy(), demo.expert_mask[samples[0][1]])

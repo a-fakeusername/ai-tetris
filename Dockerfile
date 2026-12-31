@@ -17,6 +17,6 @@ COPY . .
 EXPOSE 5000
 
 CMD ["python", "server.py", "--models", \
-      "models/12-30/ppo_20M_pre20M_fast_temp0.1_best.zip", \
-      "models/12-30/ppo_20M_pre20M_fast_temp0.5_best.zip", \
+      "models/12-30/ppo_long_temp0.1_best.zip", \
+      "models/12-30/ppo_long_temp0.5_best.zip", \
       "models/ppo_10M_pre5M_temp0.5_best.zip"]

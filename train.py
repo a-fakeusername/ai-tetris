@@ -102,7 +102,7 @@ def format_steps(steps):
 
 def run_paths(algorithm, total_timesteps, pretrain_steps, output_file=None, log_dir=None, *,
               name=None, reward='survival', pretrain_temperature=1.0, pretrain_exploration=0.0,
-              pretrain_fast=False):
+              pretrain_fast=False, pretrain_exploration_growing=False):
     """Give automatically named artifacts a shared, unused run name."""
     tag = '_pot' if reward == 'potential' else ''
     base = f'{algorithm}{tag}_{format_steps(total_timesteps)}'
@@ -114,6 +114,8 @@ def run_paths(algorithm, total_timesteps, pretrain_steps, output_file=None, log_
             base += '_temp' + np.format_float_positional(pretrain_temperature, trim='-')
         if pretrain_exploration:
             base += '_explore' + np.format_float_positional(pretrain_exploration, trim='-')
+            if pretrain_exploration_growing:
+                base += '_growing'
     if name is not None:
         if output_file is not None or log_dir is not None:
             raise ValueError('Use --name on its own or specify --output-file and/or --log-dir')
@@ -153,7 +155,7 @@ def run_rl(env=None, model_file=None, output_file=None, *,
            eval_episodes=10, eval_max_pieces=2000, algorithm=None, env_config=None,
            buffer_size=100000, learning_starts=None, log_interval=LOG_INTERVAL,
            save_replay_buffer=False, replay_buffer=None, pretrain_steps=None, pretrain_temperature=1.0,
-           pretrain_exploration=0.0, pretrain_fast=False, name=None):
+           pretrain_exploration=0.0, pretrain_exploration_growing=False, pretrain_fast=False, name=None):
     """Train a registered algorithm on CPU with matching evaluation/playback.
 
     A supplied environment is used for single-environment training. When loading
@@ -203,6 +205,7 @@ def run_rl(env=None, model_file=None, output_file=None, *,
         raise ValueError('pretrain_temperature must be positive and finite')
     if not 0 <= pretrain_exploration <= 1:
         raise ValueError('pretrain_exploration must be between 0 and 1')
+    pretrain_exploration_growing = bool(pretrain_steps and pretrain_exploration and pretrain_exploration_growing)
     if pretrain_steps and config.actions != 'placement':
         raise ValueError('Pretraining requires placement actions')
     if algorithm == 'dqfd':
@@ -231,7 +234,8 @@ def run_rl(env=None, model_file=None, output_file=None, *,
     shared_name = output_file is None and log_dir is None
     output_file, log_dir = run_paths(algorithm, total_timesteps, pretrain_steps, output_file, log_dir, name=name,
                                      reward=config.reward, pretrain_temperature=pretrain_temperature,
-                                     pretrain_exploration=pretrain_exploration, pretrain_fast=pretrain_fast)
+                                     pretrain_exploration=pretrain_exploration, pretrain_fast=pretrain_fast,
+                                     pretrain_exploration_growing=pretrain_exploration_growing)
     output_file = str(checkpoint_path(output_file).with_suffix(''))
     if model_file:
         # Neither final candidate nor best-evaluation output may replace the input.
@@ -304,6 +308,7 @@ def run_rl(env=None, model_file=None, output_file=None, *,
                            pretrain_fast=bool(pretrain_steps and pretrain_fast),
                            pretrain_temperature=None if algorithm == 'dqfd' else pretrain_temperature,
                            pretrain_exploration=pretrain_exploration if pretrain_steps else 0.0,
+                           pretrain_exploration_growing=pretrain_exploration_growing,
                            demonstration_count=demo_count, net_arch=model.policy.net_arch,
                            resumed_from=model_file, learning_rate=learning_rate,
                            n_steps=getattr(model, 'n_steps', None), batch_size=getattr(model, 'batch_size', None),
@@ -327,12 +332,13 @@ def run_rl(env=None, model_file=None, output_file=None, *,
             print(f'{teacher}: {pretrain_steps} pretraining steps, then RL: {total_timesteps} steps')
         if algorithm == 'dqfd':
             model.prepare_demos(config, pretrain_steps, seed, n_epochs, log_interval,
-                                pretrain_exploration, fast=pretrain_fast)
+                                pretrain_exploration, fast=pretrain_fast, growing=pretrain_exploration_growing)
             print('Starting online DQfD with prioritized demonstration replay')
         elif pretrain_steps:
             from rl_pretrain import pretrain
             pretrain(model, config, pretrain_steps, seed, batch_size, log_interval,
-                     pretrain_temperature, pretrain_exploration, fast=pretrain_fast)
+                     pretrain_temperature, pretrain_exploration, fast=pretrain_fast,
+                     growing=pretrain_exploration_growing)
             print('Switching to pure RL')
         if pretrain_steps or algorithm == 'dqfd':
             from rl_pretrain import RemainingBudget
@@ -554,6 +560,8 @@ def parse_args(argv=None):
                         help='Imitation temperature for PPO, A2C and DQN only (default: 1, lower is sharper)')
     parser.add_argument('--pretrain-exploration', type=float, default=0.0,
                         help='Probability of a uniform random placement during pretraining (0 to 1, default: 0)')
+    parser.add_argument('--pretrain-exploration-growing', action='store_true',
+                        help='Increase exploration linearly from 0 to --pretrain-exploration during pretraining')
     parser.add_argument('--n-envs', type=int, default=4)
     parser.add_argument('--vec-env', choices=['dummy', 'subproc'], default='dummy')
     parser.add_argument('--n-steps', type=int, default=512)
@@ -592,6 +600,7 @@ def main(argv=None):
                total_timesteps=args.timesteps, pretrain_steps=args.pretrain_steps,
                pretrain_temperature=args.pretrain_temperature,
                pretrain_exploration=args.pretrain_exploration,
+               pretrain_exploration_growing=args.pretrain_exploration_growing,
                pretrain_fast=args.pretrain_fast,
                n_envs=args.n_envs, vec_env=args.vec_env,
                n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=args.n_epochs,

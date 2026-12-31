@@ -12,7 +12,7 @@ import torch
 
 from rl_algorithms import load_agent
 from rl_pretrain import (AgreementLog, BITS, drops, expectimax_action, expectimax_scores,
-                         placements, soft_targets, pretrain_action)
+                         placements, soft_targets, pretrain_action, exploration_schedule)
 from tetris_game import EnvConfig, PIECE_ORDER, TetrisGame, get_piece_info
 from train import format_steps, main, parse_args, run_paths, run_rl
 
@@ -37,6 +37,16 @@ class PretrainTests(unittest.TestCase):
         self.assertEqual(first['overall_agreement'], '')
         self.assertEqual(last['overall_count'], '1')
         self.assertEqual(float(last['new_agreement']), 1.)
+
+    def test_growing_exploration(self):
+        np.testing.assert_allclose(list(exploration_schedule(5, .2, True)), [0, .05, .1, .15, .2])
+        self.assertEqual(list(exploration_schedule(1, .2, True)), [0])
+        self.assertEqual(list(exploration_schedule(5, .2, False)), [.2] * 5)
+        self.assertEqual(list(exploration_schedule(5, 0, True)), [0] * 5)
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            model, logs = run_paths('ppo', 1000, 10, pretrain_exploration_growing=True)
+            self.assertEqual(Path(model), Path('models/ppo_1k_pre10'))
+            self.assertEqual(Path(logs), Path('logs/ppo_1k_pre10'))
 
     def test_exploration(self):
         scores = np.array([3., -np.inf, 7., -np.inf])
@@ -78,15 +88,18 @@ class PretrainTests(unittest.TestCase):
             args = ['--timesteps', '1500', '--pretrain-steps', '6', '--n-envs', '1',
                     '--buffer-size', '32', '--eval-episodes', '1', '--eval-max-pieces', '2',
                     '--pretrain-temperature', '0.5', '--pretrain-exploration', '0.1',
-                    '--save-replay-buffer', '--no-plot']
-            name = 'dqn_pot_1.5k_pre6_temp0.5_explore0.1'
-            main(args + ['--algorithm', 'dqn', '--reward', 'potential'])
+                    '--pretrain-exploration-growing', '--save-replay-buffer', '--no-plot']
+            name = 'dqn_pot_1.5k_pre6_temp0.5_explore0.1_growing'
+            with patch('rl_pretrain.pretrain_action', wraps=pretrain_action) as choose:
+                main(args + ['--algorithm', 'dqn', '--reward', 'potential', '--max-steps', '2'])
+            np.testing.assert_allclose([call.args[1] for call in choose.call_args_list], np.linspace(0, .1, 6))
             main(args + ['--model-file', f'models/{name}.zip'])
             for stem in (name, name + '_2'):
                 for suffix in ('.zip', '_best.zip', '_replay.pkl'):
                     self.assertTrue(Path('models', stem + suffix).is_file())
                 metadata = json.loads(Path('logs', stem, 'run.json').read_text())
                 self.assertEqual(metadata['pretrain_exploration'], .1)
+                self.assertTrue(metadata['pretrain_exploration_growing'])
                 self.assertEqual(Path(metadata['output_file']), Path('models', stem))
 
     def test_nested_run_name(self):

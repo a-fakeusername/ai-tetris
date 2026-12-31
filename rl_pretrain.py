@@ -111,6 +111,15 @@ def expectimax_action(game, *, fast=False):
     return int(expectimax_scores(game, fast=fast).argmax())
 
 
+def exploration_schedule(steps, exploration, growing):
+    """Yield a probability per demonstration, independent of game resets."""
+    for index in range(steps):
+        if growing and exploration:
+            yield exploration * (index / max(1, steps - 1))
+        else:
+            yield exploration
+
+
 def pretrain_action(scores, exploration, rng):
     """Choose the executed move without changing the teacher scores."""
     if exploration and rng.random() < exploration:
@@ -167,13 +176,14 @@ class AgreementLog:
 
 
 def pretrain(model, config, steps, seed, batch_size, log_interval, temperature=1.0, exploration=0.0,
-             *, fast=False):
+             *, fast=False, growing=False):
     with (Path(model.logger.dir) / 'pretraining.csv').open('w', newline='', encoding='utf-8') as stream:
         agreement = AgreementLog(stream, log_interval, steps)
-        _imitate(model, config, steps, seed, batch_size, temperature, exploration, agreement, fast)
+        schedule = exploration_schedule(steps, exploration, growing)
+        _imitate(model, config, steps, seed, batch_size, temperature, schedule, agreement, fast)
 
 
-def _imitate(model, config, steps, seed, batch_size, temperature, exploration, agreement, fast):
+def _imitate(model, config, steps, seed, batch_size, temperature, schedule, agreement, fast):
     """Stream expert trajectories through cross-entropy, keeping replay clean."""
     game = TetrisGame(model_type='RL', config=config, record_history=False)
     policy = model.policy
@@ -184,7 +194,7 @@ def _imitate(model, config, steps, seed, batch_size, temperature, exploration, a
     try:
         obs, _ = game.reset(seed=seed)
         states, scores = [], []
-        for i in range(1, steps + 1):
+        for i, exploration in enumerate(schedule, start=1):
             states.append(obs)
             values = expectimax_scores(game, fast=fast)
             scores.append(values)

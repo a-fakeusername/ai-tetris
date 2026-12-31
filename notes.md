@@ -1,3 +1,7 @@
+next to try:
+~~even higher exploration, or growing exploration~~
+better heuristic and rl reward functions
+
 ## 12/30
 ### PPO
 ![](images/ppo12-30.png)
@@ -9,9 +13,16 @@ pre5M with exploration 0/0.02 seem about the same, 0.1 is still slightly worse
 ![](images/ppo_long12-30.png)
 ![](images/ppo_long_training12-30.png)
 
+20M pre20M fast
+
 Trained using fast (no lookahead) to get more pretraining. Moves have similar score by teacher, so use lower temperature.
 Temperature 0.1 gives better distribution more focused on the best moves.
 Should try .01 next, also haven't tried exploration with new settings yet (lower temp, more pretrain).
+
+![](images/ppo_metric12-30.png)
+With temp 0.01, performance is slightly worse, but we actually see a modest improvement when adding 0.1 exploration now.
+Trying with 0.25 exploration and .5 linear growth exploration, results are poor.
+However, training curves are very similar, so could just be variance. temp 0.01 actually has best training curve but worst performance, perhaps mismatch.
 
 Afterwards, if in a good state (also depending on how good teacher is), we can run genetic on teacher weights
 

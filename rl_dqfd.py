@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from stable_baselines3 import DQN
 from stable_baselines3.common.buffers import ReplayBuffer
 
-from rl_pretrain import AgreementLog, expectimax_scores, pretrain_action
+from rl_pretrain import AgreementLog, expectimax_scores, exploration_schedule, pretrain_action
 from tetris_game import TetrisGame
 
 
@@ -117,7 +117,8 @@ def margin_loss(values, actions, margin=.8):
 
 
 class DQfD(DQN):
-    def prepare_demos(self, config, steps, seed, epochs, log_interval, exploration=0.0, *, fast=False):
+    def prepare_demos(self, config, steps, seed, epochs, log_interval, exploration=0.0, *,
+                      fast=False, growing=False):
         replay = self.replay_buffer
         replay.end_trajectories()
         if not steps:
@@ -131,9 +132,10 @@ class DQfD(DQN):
         game = TetrisGame(model_type='RL', config=config, record_history=False)
         try:
             obs, _ = game.reset(seed=seed)
-            for i in range(1, steps + 1):
+            schedule = exploration_schedule(steps, exploration, growing)
+            for i, probability in enumerate(schedule, start=1):
                 scores = expectimax_scores(game, fast=fast)
-                action, demo.expert_mask[demo.pos] = pretrain_action(scores, exploration, rng)
+                action, demo.expert_mask[demo.pos] = pretrain_action(scores, probability, rng)
                 nxt, reward, done, truncated, _ = game.step(action)
                 demo.add(obs, nxt, np.array([action]), reward, done or truncated,
                          [{'TimeLimit.truncated': truncated and not done}])

@@ -21,6 +21,8 @@ npm install
 npm run dev
 ```
 
+Some models are default ran so check Dockerfile and remove from CMD. You need to manually train some models since they aren't shared
+
 Open http://localhost:5173 and switch **Current: player** to bot. Set `MODEL=RL` in `.env` for the server; training commands explicitly select RL. `MODE=DEV` enables Flask debug mode. A short run verifies the pipeline; it is not a trained expert.
 
 ## Environment and experiment choices
@@ -99,6 +101,12 @@ This runs 30,000 imitation steps followed by 1,000,000 DQN steps. The same optio
 * Console agreement compares the model's top choice with the teacher's before each batch update, both cumulatively and since the previous report. This measures agreement on training states. The teacher stops at the handoff. DQN synchronizes its target network and keeps demonstrations out of replay. Its normal replay warmup still applies, so keep `--learning-starts` below the RL budget for short runs.
 * Use a nonnegative integer for `--pretrain-steps`. After pretraining, the final RL rollout shortens to fit the RL budget, rounded up to a whole vector step (use one worker for exact counts). On resume, both budgets apply to the new invocation. Omit the flag to continue with pure RL.
 * `run.json` records both budgets. Evaluation, checkpoint timesteps, exploration schedules and RL logs count only RL steps. Search can take much longer per step than RL, especially without preview.
+
+### Growing pretraining exploration
+
+Add `--pretrain-exploration-growing` to increase the random placement probability linearly across the entire demonstration budget. For example, `--pretrain-exploration 0.2 --pretrain-exploration-growing` starts at 0%, reaches 10% halfway through and ends at 20%. Game resets do not restart the schedule. A single demonstration uses 0%. Without the flag the probability stays constant.
+
+This works with both teachers and all four algorithms. It applies only to newly collected demonstrations. Automatic names end in `_explore0.2_growing` for the example above. With zero exploration or no new demonstrations, the flag has no effect on behavior or naming.
 
 ### Fast pretraining
 
