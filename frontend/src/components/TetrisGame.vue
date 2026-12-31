@@ -11,7 +11,7 @@
     ></canvas>
     <p v-if="score !== null">Score: {{ score }}</p>
     <p>Lines: {{ lines }} · Pieces: {{ pieces }} · Return: {{ totalReward.toFixed(1) }}</p>
-    <label>Checkpoint
+    <label>Bot
       <select :value="selectedModel" @change="selectModel($event.target.value)">
         <option v-for="model in models" :key="model.id" :value="model.id">{{ model.name }}</option>
       </select>

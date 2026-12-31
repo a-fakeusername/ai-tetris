@@ -1,5 +1,3 @@
-version: '3.8' # Specifies the Docker Compose file format version
-
 services:
   frontend:
     container_name: tetris-frontend

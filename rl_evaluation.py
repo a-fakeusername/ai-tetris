@@ -65,7 +65,7 @@ class SurvivalEvalCallback(BaseCallback):
     def __init__(self, output_file, log_dir, interval=100000, episodes=10, max_pieces=2000):
         super().__init__()
         from rl_algorithms import checkpoint_path
-        self.best_path = str(checkpoint_path(output_file).with_suffix('')) + '_best'
+        self.best_path = str(checkpoint_path(output_file).with_suffix('')) + '_best.zip'
         self.history_path = Path(log_dir) / 'evaluation.jsonl'
         self.interval = interval
         self.episodes = episodes

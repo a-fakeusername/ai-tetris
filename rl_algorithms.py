@@ -6,8 +6,9 @@ from zipfile import ZipFile
 from stable_baselines3 import PPO, A2C, DQN
 from tetris_game import EnvConfig
 from rl_policy import RotationExplorationPolicy
+from rl_dqfd import DQfD, PrioritizedReplay
 
-ALGORITHMS = {'ppo': PPO, 'a2c': A2C, 'dqn': DQN}
+ALGORITHMS = {'ppo': PPO, 'a2c': A2C, 'dqn': DQN, 'dqfd': DQfD}
 
 
 def checkpoint_path(path):
@@ -41,7 +42,7 @@ def create_agent(algorithm, env, config, *, learning_rate, seed, n_steps,
                  batch_size, n_epochs, buffer_size, learning_starts):
     common = dict(env=env, learning_rate=learning_rate, gamma=config.gamma,
                   device='cpu', verbose=1, seed=seed,
-                  policy_kwargs=dict(net_arch=[128, 128]))
+                  policy_kwargs=dict(net_arch=[256, 256]))
     if algorithm == 'ppo':
         import torch.nn as nn
         common['policy_kwargs']['activation_fn'] = nn.ReLU
@@ -50,8 +51,10 @@ def create_agent(algorithm, env, config, *, learning_rate, seed, n_steps,
                     ent_coef=.01, target_kl=.02, gae_lambda=.95)
     elif algorithm == 'a2c':
         model = A2C('MlpPolicy', **common, n_steps=n_steps, ent_coef=.01, gae_lambda=.95)
-    elif algorithm == 'dqn':
-        model = DQN('MlpPolicy', **common, buffer_size=buffer_size,
+    elif algorithm in ('dqn', 'dqfd'):
+        if algorithm == 'dqfd':
+            common.update(replay_buffer_class=PrioritizedReplay, exploration_initial_eps=.2)
+        model = ALGORITHMS[algorithm]('MlpPolicy', **common, buffer_size=buffer_size,
                     learning_starts=learning_starts, batch_size=batch_size,
                     train_freq=4, gradient_steps=1, target_update_interval=2000,
                     exploration_fraction=.3, exploration_final_eps=.05)

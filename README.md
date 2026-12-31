@@ -1,6 +1,6 @@
 ﻿# Tetris reinforcement learning laboratory
 
-Train PPO, A2C, or DQN, compare reproducible evaluations, and watch any checkpoint in the Vue client. Existing 227-input/40-action PPO checkpoints still load. Legacy HEURISTIC/PyGAD and NEAT code is retained.
+Train PPO, A2C, DQN or DQfD, compare reproducible evaluations, and watch any checkpoint in the Vue client. Existing 227-input/40-action PPO checkpoints still load. Legacy HEURISTIC/PyGAD and NEAT code is retained.
 
 ## Quick start
 
@@ -8,8 +8,8 @@ Use Python 3.12 and the pinned dependencies in `requirements.txt`:
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m unittest -v test_training test_rotation_learning test_server test_rl_modular
-python train.py --model RL --algorithm ppo --timesteps 1000000 --output-file models/ppo --log-dir logs/ppo --no-plot
+python -m unittest -v test_training test_rotation_learning test_server test_rl_modular test_rl_pretrain test_dqfd
+python train.py --model RL --algorithm ppo --timesteps 1000000 --name ppo --no-plot
 python server.py models/ppo_best.zip
 ```
 
@@ -35,7 +35,7 @@ This is a simplified classic-style 10x20 game: seven tetrominoes sampled indepen
 | `--actions placement` (default) | Discrete(40): `rotation * 10 + leftmost occupied column` | One decision per piece; fast credit assignment. Rotates above the chosen column and drops vertically. It excludes slides/tucks and does not check a controller path from spawn. Out-of-range columns clamp; symmetric rotations alias, preserving old checkpoints. |
 | `--actions primitive` | Discrete(8): left, right, down, hard drop, clockwise, counterclockwise, 180 degrees, wait | Adds normalized x/y and four rotation indicators to the observation. One gravity tick follows each action unless it already locks; down can descend two rows. Supports movement/rotation during descent, but learning has a longer horizon. |
 
-All observations are in [0, 1]. Primitive decisions use fixed gravity, independent of the player's wall-clock fall speed. Waiting cannot stop gravity. There is no CNN or recurrent model; both observation modes use a 128/128 MLP. A factorized rotation/column action space was avoided because rotation changes which columns fit. A future alternative is a masked set of reachable afterstates; that would require a new checkpoint schema and consistent masking during training, evaluation, and playback.
+All observations are in [0, 1]. Primitive decisions use fixed gravity, independent of the player's wall-clock fall speed. Waiting cannot stop gravity. Both observation modes use an MLP with two 256-unit hidden layers for new PPO, A2C and DQN models. Resumed models keep the architecture saved in the checkpoint. A factorized rotation/column action space was avoided because rotation changes which columns fit.
 
 New training runs use uint8 boards instead of object arrays of color strings. Collision/drop geometry uses cached occupied cells and column heights; an RL placement does not simulate individual falling ticks. The frontend accepts numeric colors. The legacy object representation remains available through `EnvConfig(numeric_board=False)` for API compatibility. The old uneven-height heuristic incorrectly summed heights; it now computes adjacent height differences, so historical heuristic weights may need retuning.
 
@@ -56,9 +56,9 @@ Reward totals are only comparable within the same reward/action/gamma configurat
 Algorithms live in `rl_algorithms.py`; the game configuration is `EnvConfig` in `tetris_game.py`. Training, evaluation, and server playback share the registry and checkpoint metadata. SB3 ZIPs embed the algorithm, schema version, and complete environment configuration. Incompatible resume settings are rejected even if spaces have the same size.
 
 ```powershell
-python train.py --model RL --algorithm ppo --timesteps 5000000 --seed 0 --output-file models/ppo_s0 --log-dir logs/ppo_s0 --no-plot
-python train.py --model RL --algorithm a2c --n-steps 32 --timesteps 5000000 --seed 0 --output-file models/a2c_s0 --log-dir logs/a2c_s0 --no-plot
-python train.py --model RL --algorithm dqn --n-envs 1 --learning-rate 0.0001 --timesteps 5000000 --seed 0 --output-file models/dqn_s0 --log-dir logs/dqn_s0 --save-replay-buffer --no-plot
+python train.py --model RL --algorithm ppo --timesteps 5000000 --seed 0 --name ppo_s0 --no-plot
+python train.py --model RL --algorithm a2c --n-steps 32 --timesteps 5000000 --seed 0 --name a2c_s0 --no-plot
+python train.py --model RL --algorithm dqn --n-envs 1 --learning-rate 0.0001 --timesteps 5000000 --seed 0 --name dqn_s0 --save-replay-buffer --no-plot
 ```
 
 * **PPO** is the starting point: clipped updates, gamma .995, GAE .95, four optimizer epochs, KL stopping, entropy coefficient .01. Placement PPO also adds entropy over physically distinct orientations, preventing column-only exploration from satisfying all exploration pressure.
@@ -67,7 +67,70 @@ python train.py --model RL --algorithm dqn --n-envs 1 --learning-rate 0.0001 --t
 
 The global default learning rate is .0003; the DQN example deliberately overrides it. The default is four in-process environments and one PyTorch CPU thread. Small networks often spend more time coordinating threads/processes than computing. Benchmark before using `--vec-env subproc` or more `--torch-threads`. PPO/A2C complete full rollouts, so actual steps can exceed the requested budget. PPO batch size should divide `n_envs * n_steps`.
 
-Repeat comparisons with training seeds 0, 1, and 2. Keep reward, observation, preview, evaluation seeds, and caps identical. Use a fresh `--log-dir` and output name for every experiment. Monitor files get new names if they already exist, but `progress.csv` and `run.json` describe the latest invocation and are replaced; evaluation JSONL is appended.
+Repeat comparisons with training seeds 0, 1, and 2. Keep reward, observation, preview, evaluation seeds, and caps identical. Choose a shared `--name` for each experiment. The trainer prints the actual paths, including any suffix added to avoid overwriting previous runs.
+
+### DQfD with expectimax demonstrations
+
+```powershell
+python train.py --algorithm dqfd --pretrain-steps 10000 --timesteps 1000000 --n-envs 1 --save-replay-buffer --no-plot
+python rl_evaluation.py models/dqfd_1M_pre10k_best.zip
+python train.py --model-file models/dqfd_1M_pre10k.zip --replay-buffer models/dqfd_1M_pre10k_replay.pkl --timesteps 500000 --n-envs 1 --save-replay-buffer --no-plot
+```
+
+This adaptation of [Deep Q-learning from Demonstrations](https://arxiv.org/abs/1704.03732) uses one-piece expectimax as the expert. It uses the same 256×256 network and placement actions as the DQN example. The example commands assume fresh output names.
+
+1. Collect expectimax transitions, including actual game rewards. Without a replay file, DQfD defaults to 10,000 demonstrations. These steps are separate from the online budget. With `--pretrain-exploration`, random moves contribute to TD learning but receive no expert margin loss or expert priority bonus. Saved replay preserves this distinction.
+2. Train offline with prioritized sampling for `--n-epochs` passes (default 4, each drawing roughly one dataset's worth of samples with replacement). The objective combines one-step and up-to-ten-step Double DQN targets, a 0.8 margin on expert actions, and L2 regularization. DQfD does not use the softmax temperature.
+3. Continue online with the same objective. Only expert transitions receive the margin loss. Sampling uses absolute one-step TD error with a priority bonus for demonstrations, exponent 0.6 and importance correction exponent 0.4. Check `train/demo_fraction` and `train/margin_loss` in progress.csv. Exploration starts at 0.2 and decays to 0.05. Random warmup defaults to zero.
+
+The online ring uses `--buffer-size`. Permanent demonstrations use additional memory proportional to the demonstration count. Save replay to retain both pools and priorities for the final checkpoint. When resuming with replay, DQfD reuses the demonstrations unless you explicitly request additional ones with `--pretrain-steps`. Without replay it generates a fresh set. Evaluation, the notebook and server playback need only the checkpoint ZIP.
+
+### Optional expectimax pretraining for DQN, PPO and A2C
+
+```powershell
+python train.py --algorithm dqn --timesteps 1000000 --pretrain-steps 30000 --n-envs 1 --no-plot
+```
+
+This runs 30,000 imitation steps followed by 1,000,000 DQN steps. The same option works with PPO and A2C. Use placement actions. The default is 0 (ordinary RL). The Python equivalent is `run_rl(algorithm='dqn', total_timesteps=1_000_000, pretrain_steps=30_000, n_envs=1)`.
+
+* For each distinct drop the teacher finds the best follow-up for each of the seven possible next pieces and averages those scores. With `--preview` it considers only the visible next piece. It rewards cleared lines and penalizes height, holes, unevenness and top-outs. Search branches do not consume training steps.
+* By default the teacher plays its best move. The actor or DQN learns from all distinct placements using cross-entropy against `softmax(expectimax_scores / temperature)`. Equivalent action codes share one representative. The default `--pretrain-temperature 1.0` uses the original score scale. Lower values concentrate probability on stronger moves and higher values spread it more evenly.
+* For all four algorithms, `--pretrain-exploration 0.1` gives each pretraining decision a 10% chance of sampling uniformly from distinct unmasked placements, including the best move. The probability ranges from 0 to 1 and defaults to 0. The sampler uses its own seeded random stream. Softmax targets still come from expectimax, and online exploration settings stay unchanged.
+* Console agreement compares the model's top choice with the teacher's before each batch update, both cumulatively and since the previous report. This measures agreement on training states. The teacher stops at the handoff. DQN synchronizes its target network and keeps demonstrations out of replay. Its normal replay warmup still applies, so keep `--learning-starts` below the RL budget for short runs.
+* Use a nonnegative integer for `--pretrain-steps`. After pretraining, the final RL rollout shortens to fit the RL budget, rounded up to a whole vector step (use one worker for exact counts). On resume, both budgets apply to the new invocation. Omit the flag to continue with pure RL.
+* `run.json` records both budgets. Evaluation, checkpoint timesteps, exploration schedules and RL logs count only RL steps. Search can take much longer per step than RL, especially without preview.
+
+### Fast pretraining
+
+```powershell
+python train.py --algorithm ppo --timesteps 10000000 --pretrain-steps 1000000 --pretrain-fast --name 12-30/ --no-plot
+```
+
+Add `--pretrain-fast` (Python: `pretrain_fast=True`) to score only the board after placing the current piece and clearing lines. Each placement earns 2 points per cleared line, minus 0.05 per unit of total column height, 0.5 per hole and 0.05 per unit of adjacent height difference. The teacher skips all next-piece search, even with preview enabled. Omitting the flag keeps one-piece expectimax.
+
+This applies to PPO, A2C, DQN and new DQfD demonstrations. Temperature, exploration and online RL keep their existing behavior. Agreement is measured against the selected teacher. Automatic names include `_fast` immediately after the pretraining count when collecting new samples. The example writes `models/12-30/ppo_10M_pre1M_fast.zip` and `logs/12-30/ppo_10M_pre1M_fast/`. An explicit full run name still takes precedence.
+
+### Shared model and log names
+
+```powershell
+python train.py --algorithm ppo --timesteps 10000000 --name 12-30/ppo_10M --no-plot
+```
+
+This creates `models/12-30/ppo_10M.zip`, `models/12-30/ppo_10M_best.zip` when evaluation is enabled, and `logs/12-30/ppo_10M/`. Use `12-30/ppo_10M` in the notebook's model list. The equivalent Python argument is `run_rl(name='12-30/ppo_10M', total_timesteps=10_000_000)`.
+
+Supply a relative path under both roots. A trailing slash, as in `--name 12-30/`, keeps the automatic name inside that folder. Omit `--name` to use the automatic name at the top level. The separate `--output-file` and `--log-dir` overrides remain available when `--name` is omitted.
+
+### Automatic naming
+
+The DQN pretraining example writes `models/dqn_1M_pre30k.zip`, the best evaluation checkpoint at `models/dqn_1M_pre30k_best.zip`, and logs under `logs/dqn_1M_pre30k/`. Repeated runs add `_2`, `_3`, and so on to the shared name. The optional replay buffer uses the same name with `_replay.pkl`.
+
+Names use the requested RL steps for this invocation, including on resume. A run without pretraining uses just the algorithm and RL budget, such as `dqn_1M` or `ppo_250k`. Enter whole numbers on the command line. Names abbreviate thousands with `k` and millions with `M`, preserving fractions such as `1.5M`. Override either path independently with `--output-file` or `--log-dir`. The same defaults apply to `run_rl()`.
+
+With `--reward potential`, the trainer adds `_pot` after the algorithm in default checkpoint and log names, such as `dqn_pot_1M` or `dqn_pot_1M_pre30k`. Resuming a potential-reward checkpoint keeps this tag automatically.
+
+With softmax pretraining, `--pretrain-temperature 0.5` adds `_temp0.5` to the run name, for example `dqn_pot_1M_pre30k_temp0.5`. The trainer omits this suffix at temperature 1, without pretraining, and for DQfD.
+
+When collecting new pretraining steps with nonzero exploration, the trainer appends the probability to the default checkpoint and log names, for example `dqn_pot_1M_pre30k_temp0.5_explore0.1` or `dqfd_1M_pre10k_explore0.1`.
 
 ### Resume and checkpoint behavior
 
@@ -95,6 +158,7 @@ The random baseline uses the supplied checkpoint's environment settings. Without
 Each run writes:
 
 * `run.json`: configuration, seed, vectorization, requested budget and main training settings.
+* `pretraining.csv` records top-choice agreement with the teacher before each optimizer update, summarized every `--log-interval` samples and at the end of pretraining. `overall_agreement` covers all samples so far and `new_agreement` covers only the samples since the previous report. Both are fractions from 0 to 1, with match and sample counts alongside them. For DQfD, `samples` counts offline replay draws across epochs, including repeats. Only expert-labeled draws enter agreement counts. A blank rate means there were no eligible samples. Online RL leaves this file unchanged.
 * `*.monitor.csv`: episode reward `r`, decision count `l`, score, lines, and pieces, for every environment.
 * The console and `progress.csv` report optimizer, rollout and timing metrics every 50,000 total environment timesteps for PPO, A2C and DQN. Set `--log-interval N` to change the timestep interval. Resumed runs use the checkpoint's cumulative counter. Vector workers report on the first step that reaches or crosses each multiple. A run ending between milestones prints a final table.
 * `evaluation.jsonl`: evaluation metrics, timestep, placement orientations, and whether the checkpoint was promoted.
@@ -120,7 +184,9 @@ There is no reliable step count at which this stochastic game is "solved." A pra
 python server.py --models models/ppo_s0_best.zip models/a2c_s0_best.zip models/dqn_s0_best.zip --delay 0.1
 ```
 
-Choose a checkpoint from the browser dropdown to start a new bot game. The server recreates the environment from that checkpoint, preserving configuration even when observation/action spaces differ. The page shows algorithm, observation/action/reward settings, lines, pieces, score and return. Restart begins another game; switching back to player enables manual controls. Only checkpoints listed by the server can be selected.
+Choose a policy from the **Bot** dropdown to start a new game. The server lists the configured checkpoints first, then two built-in options that need no model files. **Fast heuristic** scores each immediate placement. **1-lookahead expectimax** averages the best follow-up across all seven possible next pieces. Both use placement actions without preview and follow the server's `--delay` setting.
+
+Selecting a checkpoint restores its saved environment settings. Restart keeps the selected bot. Switching back to player enables manual controls.
 
 ## Validation and performance
 

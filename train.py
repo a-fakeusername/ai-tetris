@@ -11,7 +11,7 @@ import os
 import pickle
 import random
 from time import perf_counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 LOG_DIR = "./logs/"
 
@@ -90,13 +90,70 @@ class TimestepLogCallback(BaseCallback):
             self.model.dump_logs()
 
 
-def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
+def format_steps(steps):
+    """Compact step counts without rounding distinct budgets to the same name."""
+    for digits, suffix in ((6, 'M'), (3, 'k')):
+        if steps >= 10 ** digits:
+            whole, fraction = divmod(steps, 10 ** digits)
+            decimal = f'.{fraction:0{digits}d}'.rstrip('0') if fraction else ''
+            return f'{whole}{decimal}{suffix}'
+    return str(steps)
+
+
+def run_paths(algorithm, total_timesteps, pretrain_steps, output_file=None, log_dir=None, *,
+              name=None, reward='survival', pretrain_temperature=1.0, pretrain_exploration=0.0,
+              pretrain_fast=False):
+    """Give automatically named artifacts a shared, unused run name."""
+    tag = '_pot' if reward == 'potential' else ''
+    base = f'{algorithm}{tag}_{format_steps(total_timesteps)}'
+    if pretrain_steps:
+        base += f'_pre{format_steps(pretrain_steps)}'
+        if pretrain_fast:
+            base += '_fast'
+        if algorithm != 'dqfd' and pretrain_temperature != 1:
+            base += '_temp' + np.format_float_positional(pretrain_temperature, trim='-')
+        if pretrain_exploration:
+            base += '_explore' + np.format_float_positional(pretrain_exploration, trim='-')
+    if name is not None:
+        if output_file is not None or log_dir is not None:
+            raise ValueError('Use --name on its own or specify --output-file and/or --log-dir')
+        requested = os.fspath(name).strip().replace('\\', '/')
+        if requested.endswith('/'):
+            requested += base
+        relative = PureWindowsPath(requested.removesuffix('.zip'))
+        if not relative.parts or relative.anchor or '..' in relative.parts:
+            raise ValueError('--name must be a relative run name without ".."')
+        base = relative.as_posix()
+        for root in (Path('models'), Path('logs')):
+            if not (root / base).resolve().is_relative_to(root.resolve()):
+                raise ValueError(f'--name must stay inside {root}')
+    number = 1
+    while True:
+        run_name = base if number == 1 else f'{base}_{number}'
+        number += 1
+        if output_file is None and any((Path('models') / (run_name + suffix)).exists()
+                                       for suffix in ('.zip', '_best.zip', '_replay.pkl')):
+            continue
+        if log_dir is None:
+            folder = Path('logs') / run_name
+            try:
+                folder.mkdir(parents=True)
+            except FileExistsError:
+                continue
+            log_dir = str(folder)
+        else:
+            os.makedirs(log_dir, exist_ok=True)
+        return (str(Path('models') / run_name) if output_file is None else output_file), log_dir
+
+
+def run_rl(env=None, model_file=None, output_file=None, *,
            total_timesteps=TRAIN_STEPS, n_envs=None, vec_env="dummy", n_steps=512,
            batch_size=256, n_epochs=4, torch_threads=None, seed=0,
-           log_dir=LOG_DIR, plot=True, learning_rate=None, eval_interval=100000,
+           log_dir=None, plot=True, learning_rate=None, eval_interval=100000,
            eval_episodes=10, eval_max_pieces=2000, algorithm=None, env_config=None,
-           buffer_size=100000, learning_starts=10000, log_interval=LOG_INTERVAL,
-           save_replay_buffer=False, replay_buffer=None):
+           buffer_size=100000, learning_starts=None, log_interval=LOG_INTERVAL,
+           save_replay_buffer=False, replay_buffer=None, pretrain_steps=None, pretrain_temperature=1.0,
+           pretrain_exploration=0.0, pretrain_fast=False, name=None):
     """Train a registered algorithm on CPU with matching evaluation/playback.
 
     A supplied environment is used for single-environment training. When loading
@@ -118,6 +175,10 @@ def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
     algorithm = algorithm or (spec['algorithm'] if spec else 'ppo')
     if algorithm not in ALGORITHMS:
         raise ValueError(f'Unknown algorithm: {algorithm}')
+    if learning_starts is None:
+        learning_starts = 0 if algorithm == 'dqfd' else 10000
+    if pretrain_steps is None:
+        pretrain_steps = 10000 if algorithm == 'dqfd' and not replay_buffer else 0
     if env is not None and env_config is not None:
         supplied_config = env_config if isinstance(env_config, EnvConfig) else EnvConfig(**env_config)
         if env.config != supplied_config:
@@ -136,6 +197,19 @@ def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
         torch_threads = 1
     if n_envs < 1 or torch_threads < 1 or total_timesteps < 1:
         raise ValueError('n_envs, torch_threads and total_timesteps must be positive')
+    if type(pretrain_steps) is not int or pretrain_steps < 0:
+        raise ValueError('pretrain_steps must be a nonnegative integer')
+    if not np.isfinite(pretrain_temperature) or pretrain_temperature <= 0:
+        raise ValueError('pretrain_temperature must be positive and finite')
+    if not 0 <= pretrain_exploration <= 1:
+        raise ValueError('pretrain_exploration must be between 0 and 1')
+    if pretrain_steps and config.actions != 'placement':
+        raise ValueError('Pretraining requires placement actions')
+    if algorithm == 'dqfd':
+        if not pretrain_steps and not replay_buffer:
+            raise ValueError('DQfD requires positive --pretrain-steps or --replay-buffer')
+        if n_epochs < 1:
+            raise ValueError('DQfD requires positive n_epochs for offline training')
     if vec_env not in ('dummy', 'subproc'):
         raise ValueError("vec_env must be 'dummy' or 'subproc'")
     if env is not None and n_envs != 1:
@@ -152,9 +226,12 @@ def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
         raise ValueError('n_steps and batch_size must be positive')
     if buffer_size < 1 or learning_starts < 0 or log_interval < 1:
         raise ValueError('Invalid buffer size, learning_starts, or log_interval')
-    if algorithm != 'dqn' and (save_replay_buffer or replay_buffer):
-        raise ValueError('Replay buffers are only used by DQN')
-    os.makedirs(log_dir, exist_ok=True)
+    if algorithm not in ('dqn', 'dqfd') and (save_replay_buffer or replay_buffer):
+        raise ValueError('Replay buffers are only used by DQN and DQfD')
+    shared_name = output_file is None and log_dir is None
+    output_file, log_dir = run_paths(algorithm, total_timesteps, pretrain_steps, output_file, log_dir, name=name,
+                                     reward=config.reward, pretrain_temperature=pretrain_temperature,
+                                     pretrain_exploration=pretrain_exploration, pretrain_fast=pretrain_fast)
     output_file = str(checkpoint_path(output_file).with_suffix(''))
     if model_file:
         # Neither final candidate nor best-evaluation output may replace the input.
@@ -198,10 +275,10 @@ def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
                         or replay.action_space != training_env.action_space
                         or getattr(replay, 'tetris_spec', model.tetris_spec) != model.tetris_spec):
                     raise ValueError('Replay buffer must match checkpoint configuration and n_envs')
-            elif algorithm == 'dqn':
+            elif algorithm in ('dqn', 'dqfd'):
                 # Refill replay before optimizer updates when only weights were saved.
                 model.learning_starts = model.num_timesteps + learning_starts
-                print('DQN replay starts empty; use --replay-buffer for replay continuity.')
+                print('Online replay starts empty. Use --replay-buffer for replay continuity.')
             print('Model loaded from file', model_file)
         else:
             if replay_buffer:
@@ -213,12 +290,24 @@ def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
         logger = configure(log_dir, ['stdout', 'csv'])
         model.set_logger(logger)
         Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+        demo_count = None
+        if algorithm == 'dqfd':
+            from rl_dqfd import PrioritizedReplay
+            if not isinstance(model.replay_buffer, PrioritizedReplay):
+                raise ValueError('DQfD requires a DQfD replay buffer')
+            demo_count = pretrain_steps + sum(d.size() for d in model.replay_buffer.demonstrations)
         with (Path(log_dir) / 'run.json').open('w', encoding='utf-8') as file:
             json.dump(dict(algorithm=algorithm, env=config.to_dict(), seed=seed,
+                           name=Path(log_dir).relative_to('logs').as_posix() if shared_name else None,
                            n_envs=n_envs, vec_env=vec_env, requested_steps=total_timesteps,
+                           pretrain_steps=pretrain_steps, rl_steps=total_timesteps,
+                           pretrain_fast=bool(pretrain_steps and pretrain_fast),
+                           pretrain_temperature=None if algorithm == 'dqfd' else pretrain_temperature,
+                           pretrain_exploration=pretrain_exploration if pretrain_steps else 0.0,
+                           demonstration_count=demo_count, net_arch=model.policy.net_arch,
                            resumed_from=model_file, learning_rate=learning_rate,
                            n_steps=getattr(model, 'n_steps', None), batch_size=getattr(model, 'batch_size', None),
-                           n_epochs=getattr(model, 'n_epochs', None),
+                           n_epochs=n_epochs if algorithm == 'dqfd' else getattr(model, 'n_epochs', None),
                            buffer_size=getattr(model, 'buffer_size', None),
                            learning_starts=getattr(model, 'learning_starts', None),
                            log_interval=log_interval, eval_interval=eval_interval, eval_episodes=eval_episodes,
@@ -226,16 +315,32 @@ def run_rl(env=None, model_file=None, output_file="ppo_tetris_custom_net", *,
                            torch_threads=torch_threads), file, indent=2)
         print(f'Training with {n_envs} {vec_env} environments')
         print(f'Final candidate: {output_file}.zip')
+        print(f'Logs: {log_dir}')
         callback = SurvivalEvalCallback(output_file, log_dir, eval_interval,
                                         eval_episodes, eval_max_pieces) if eval_interval else None
         # Run evaluation first so its metrics are available in the same table.
         callbacks = [callback] if callback is not None else []
         callbacks.append(TimestepLogCallback(log_interval))
         training_started = perf_counter()
+        if pretrain_steps:
+            teacher = 'Immediate heuristic' if pretrain_fast else 'One-piece expectimax'
+            print(f'{teacher}: {pretrain_steps} pretraining steps, then RL: {total_timesteps} steps')
+        if algorithm == 'dqfd':
+            model.prepare_demos(config, pretrain_steps, seed, n_epochs, log_interval,
+                                pretrain_exploration, fast=pretrain_fast)
+            print('Starting online DQfD with prioritized demonstration replay')
+        elif pretrain_steps:
+            from rl_pretrain import pretrain
+            pretrain(model, config, pretrain_steps, seed, batch_size, log_interval,
+                     pretrain_temperature, pretrain_exploration, fast=pretrain_fast)
+            print('Switching to pure RL')
+        if pretrain_steps or algorithm == 'dqfd':
+            from rl_pretrain import RemainingBudget
+            callbacks.append(RemainingBudget())
         model.learn(total_timesteps=total_timesteps, reset_num_timesteps=model_file is None,
                     log_interval=None, callback=callbacks)
         training_seconds = perf_counter() - training_started
-        model.save(output_file)
+        model.save(checkpoint_path(output_file))
         if save_replay_buffer:
             model.replay_buffer.tetris_spec = model.tetris_spec
             model.save_replay_buffer(output_file + '_replay.pkl')
@@ -423,7 +528,7 @@ def parse_args(argv=None):
     """Parse command-line options for training a Tetris agent."""
     parser = argparse.ArgumentParser(description='Train a Tetris agent')
     parser.add_argument('--model-file', help='Checkpoint to load for fine-tuning')
-    parser.add_argument('--algorithm', choices=['ppo', 'a2c', 'dqn'], default=None)
+    parser.add_argument('--algorithm', choices=['ppo', 'a2c', 'dqn', 'dqfd'], default=None)
     parser.add_argument('--observation', choices=['board', 'features'], default=None)
     parser.add_argument('--actions', choices=['placement', 'primitive'], default=None)
     parser.add_argument('--reward', choices=['survival', 'lines', 'potential'], default=None)
@@ -431,20 +536,30 @@ def parse_args(argv=None):
     parser.add_argument('--gamma', type=float, default=None)
     parser.add_argument('--max-steps', type=int, default=None)
     parser.add_argument('--buffer-size', type=int, default=100000)
-    parser.add_argument('--learning-starts', type=int, default=10000)
+    parser.add_argument('--learning-starts', type=int, help='Random warmup steps (DQN 10000, DQfD 0)')
     parser.add_argument('--save-replay-buffer', action='store_true')
     parser.add_argument('--replay-buffer')
     parser.add_argument('--log-interval', type=int, default=LOG_INTERVAL,
                         help='Progress table interval in total environment timesteps (default: 50000)')
-    parser.add_argument('--output-file', default='rl_model',
-                        help='Path to save the trained model')
+    parser.add_argument('--name', help='Shared run name under models/ and logs/, e.g. 12-30/ppo_10M. '
+                                       'End with / to use the automatic name in that folder.')
+    parser.add_argument('--output-file', help='Separate checkpoint path override (incompatible with --name)')
     parser.add_argument('--model', choices=['RL', 'HEURISTIC'], default=os.environ.get('MODEL', 'RL'))
-    parser.add_argument('--timesteps', type=int, default=TRAIN_STEPS)
+    parser.add_argument('--timesteps', type=int, default=TRAIN_STEPS, help='RL steps, excluding pretraining')
+    parser.add_argument('--pretrain-steps', type=int,
+                        help='Extra teacher steps (10000 for DQfD without replay, otherwise 0)')
+    parser.add_argument('--pretrain-fast', action='store_true',
+                        help='Score only the board after each current placement, skipping next-piece search')
+    parser.add_argument('--pretrain-temperature', type=float, default=1.0,
+                        help='Imitation temperature for PPO, A2C and DQN only (default: 1, lower is sharper)')
+    parser.add_argument('--pretrain-exploration', type=float, default=0.0,
+                        help='Probability of a uniform random placement during pretraining (0 to 1, default: 0)')
     parser.add_argument('--n-envs', type=int, default=4)
     parser.add_argument('--vec-env', choices=['dummy', 'subproc'], default='dummy')
     parser.add_argument('--n-steps', type=int, default=512)
     parser.add_argument('--batch-size', type=int, default=256)
-    parser.add_argument('--n-epochs', type=int, default=4)
+    parser.add_argument('--n-epochs', type=int, default=4,
+                        help='PPO epochs per rollout or DQfD offline epochs (default: 4)')
     parser.add_argument('--torch-threads', type=int, default=None)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--learning-rate', type=float, default=None)
@@ -452,9 +567,12 @@ def parse_args(argv=None):
                         help='Evaluation frequency in timesteps; 0 disables evaluation')
     parser.add_argument('--eval-episodes', type=int, default=10)
     parser.add_argument('--eval-max-pieces', type=int, default=2000)
-    parser.add_argument('--log-dir', default=LOG_DIR)
+    parser.add_argument('--log-dir', help='Separate log path override (incompatible with --name)')
     parser.add_argument('--no-plot', action='store_true')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.name is not None and (args.output_file is not None or args.log_dir is not None):
+        parser.error('--name cannot be combined with --output-file or --log-dir')
+    return args
 
 
 def main(argv=None):
@@ -467,11 +585,15 @@ def main(argv=None):
             value = getattr(args, key)
             if value is not None:
                 config[key] = value
-        run_rl(model_file=args.model_file, output_file=args.output_file,
+        run_rl(model_file=args.model_file, output_file=args.output_file, name=args.name,
                algorithm=args.algorithm, env_config=config, buffer_size=args.buffer_size,
                learning_starts=args.learning_starts, log_interval=args.log_interval,
                save_replay_buffer=args.save_replay_buffer, replay_buffer=args.replay_buffer,
-               total_timesteps=args.timesteps, n_envs=args.n_envs, vec_env=args.vec_env,
+               total_timesteps=args.timesteps, pretrain_steps=args.pretrain_steps,
+               pretrain_temperature=args.pretrain_temperature,
+               pretrain_exploration=args.pretrain_exploration,
+               pretrain_fast=args.pretrain_fast,
+               n_envs=args.n_envs, vec_env=args.vec_env,
                n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=args.n_epochs,
                torch_threads=args.torch_threads, seed=args.seed,
                log_dir=args.log_dir, plot=not args.no_plot, learning_rate=args.learning_rate,

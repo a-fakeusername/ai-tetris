@@ -100,6 +100,7 @@ class ModularTests(unittest.TestCase):
                                            numeric_board=True, max_steps=100)
                         before = {}
                         cls = ALGORITHMS[algorithm]
+                        off_policy = algorithm in ('dqn', 'dqfd')
                         original_learn = cls.learn
 
                         def capture(model, *args, **kwargs):
@@ -112,7 +113,8 @@ class ModularTests(unittest.TestCase):
                                            buffer_size=256, learning_starts=16, eval_interval=64, log_interval=50,
                                            eval_episodes=2, eval_max_pieces=20,
                                            output_file=path, log_dir=str(Path(directory) / algorithm / 'logs'),
-                                           plot=False, save_replay_buffer=algorithm == 'dqn')
+                                           pretrain_steps=32 if algorithm == 'dqfd' else 0,
+                                           plot=False, save_replay_buffer=off_policy)
                         with (Path(directory) / algorithm / 'logs' / 'progress.csv').open() as progress:
                             self.assertEqual([int(row['time/total_timesteps']) for row in csv.DictReader(progress)],
                                              [50, 100, 128])
@@ -130,7 +132,7 @@ class ModularTests(unittest.TestCase):
                                          learning_starts=16, output_file=path + '_resumed',
                                          log_dir=str(Path(directory) / algorithm / 'resume'),
                                          eval_interval=0, log_interval=40, plot=False,
-                                         replay_buffer=path + '_replay.pkl' if algorithm == 'dqn' else None)
+                                         replay_buffer=path + '_replay.pkl' if off_policy else None)
                         self.assertGreater(resumed.num_timesteps, model.num_timesteps)
                         with (Path(directory) / algorithm / 'resume' / 'progress.csv').open() as progress:
                             self.assertEqual([int(row['time/total_timesteps']) for row in csv.DictReader(progress)],
@@ -138,7 +140,7 @@ class ModularTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'environment semantics'):
                             changed = config.to_dict() | {'reward': 'lines'}
                             run_rl(model_file=path, env_config=changed, plot=False)
-                        if algorithm == 'dqn':
+                        if off_policy:
                             with self.assertRaisesRegex(ValueError, 'Replay buffer must match'):
                                 run_rl(model_file=path, replay_buffer=path + '_replay.pkl', n_envs=2,
                                        output_file=path + '_invalid',

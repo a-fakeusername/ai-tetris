@@ -1,3 +1,4 @@
+from enum import Enum
 from threading import Lock
 from flask import Flask, request
 from flask_socketio import SocketIO, emit, join_room, leave_room
@@ -10,6 +11,7 @@ from tetris_game import TetrisGame, EnvConfig, POSSIBLE_ACTIONS
 from stable_baselines3 import PPO
 from stable_baselines3.common.base_class import BaseAlgorithm
 from rl_algorithms import checkpoint_spec, load_agent
+from rl_pretrain import expectimax_action
 
 app = Flask(__name__)
 ORIGINS = ["http://localhost:5173", "http://localhost:8080"]
@@ -28,25 +30,40 @@ model_catalog = []
 selected_models = {}
 
 
+class Heuristic(Enum):
+    FAST = 'Fast heuristic'
+    LOOKAHEAD = '1-lookahead expectimax'
+    LEGACY = 'Legacy heuristic'
+
+
 def available_models():
-    return model_catalog or [model_file]
+    choices = list(model_catalog or [model_file])
+    if MODEL_TYPE == 'HEURISTIC':
+        choices.insert(0, Heuristic.LEGACY)
+    return [*choices, Heuristic.FAST, Heuristic.LOOKAHEAD]
 
 
 def activate_model(game, sid, index):
     paths = available_models()
     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(paths):
         raise ValueError('Invalid checkpoint selection')
-    path = paths[index]
-    spec = checkpoint_spec(path)
-    config = EnvConfig(**spec['env'])
-    candidate = TetrisGame(sid, model_type='RL', config=config, record_history=False)
-    try:
-        model = load_agent(path, env=candidate)
-    finally:
-        candidate.close()
+    choice = paths[index]
     # Preserve the object referenced by this connection's running worker.
-    game.__init__(sid, model_type='RL', record_history=False, config=config)
-    rl_models[sid] = model
+    if isinstance(choice, Heuristic):
+        if choice is Heuristic.LEGACY:
+            game.__init__(sid, model_type='HEURISTIC', weights=weights, record_history=False)
+        else:
+            game.__init__(sid, model_type='RL', config=EnvConfig(numeric_board=True), record_history=False)
+        rl_models.pop(sid, None)
+    else:
+        config = EnvConfig(**checkpoint_spec(choice)['env'])
+        candidate = TetrisGame(sid, model_type='RL', config=config, record_history=False)
+        try:
+            model = load_agent(choice, env=candidate)
+        finally:
+            candidate.close()
+        game.__init__(sid, model_type='RL', record_history=False, config=config)
+        rl_models[sid] = model
     selected_models[sid] = index
 
 
@@ -55,10 +72,14 @@ def client_state(game):
     state = game.get_state()
     state['board'] = state['board'].tolist()
     state['mode'] = game.mode
-    state['models'] = [dict(id=i, name=Path(path).stem) for i, path in enumerate(available_models())]
+    choices = available_models()
+    state['models'] = [dict(id=i, name=item.value if isinstance(item, Heuristic) else Path(item).stem)
+                       for i, item in enumerate(choices)]
     state['selected_model'] = selected_models.get(game.sid, 0)
     model = rl_models.get(game.sid)
-    state['algorithm'] = getattr(model, 'tetris_spec', {}).get('algorithm')
+    choice = choices[state['selected_model']]
+    state['algorithm'] = (choice.value if isinstance(choice, Heuristic)
+                          else getattr(model, 'tetris_spec', {}).get('algorithm'))
     state['observation'] = game.config.observation
     state['actions'] = game.config.actions
     state['reward_mode'] = game.config.reward
@@ -80,11 +101,14 @@ def game_loop_task(sid, game, lock):
                 delay = SIMULATION_DELAY
                 if game.game_active:
                     if game.mode == 'bot':
-                        if game.model_type == 'RL':
+                        choice = available_models()[selected_models[sid]]
+                        if choice is Heuristic.LEGACY:
+                            game.step(game.heuristic_move())
+                        elif isinstance(choice, Heuristic):
+                            game.step(expectimax_action(game, fast=choice is Heuristic.FAST))
+                        else:
                             action, _ = rl_models[sid].predict(game._get_obs(), deterministic=True)
                             game.step(int(action))
-                        else:
-                            game.step(game.heuristic_move())
                     else:
                         game.game_step()
                         delay = game.fall_delay
@@ -145,7 +169,7 @@ def handle_player_action(data):
             mode = 'bot' if action == 'select_model' else data.get('mode')
             if mode not in ('player', 'bot'):
                 return
-            if mode == 'bot' and game.model_type == 'RL' and (sid not in rl_models or action == 'select_model'):
+            if mode == 'bot' and (sid not in selected_models or action == 'select_model'):
                 try:
                     activate_model(game, sid, data.get('model_id', selected_models.get(sid, 0)))
                 except (OSError, ValueError, KeyError, TypeError, BadZipFile) as exc:
