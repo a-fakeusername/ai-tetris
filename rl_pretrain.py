@@ -9,7 +9,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.type_aliases import TrainFreq
 
 from tetris_game import (BOARD_HEIGHT, BOARD_WIDTH, EMPTY_CELL, PIECE_ORDER,
-                         TETROMINOES, TetrisGame, get_piece_info)
+                         TETROMINOES, TetrisGame, get_piece_info, heuristic_score)
 
 
 # Each column is an integer with bit zero at the floor. Batch all the children
@@ -69,15 +69,10 @@ def drops(columns, pieces):
     return boards, cleared, overflow
 
 
-def heuristic_scores(boards, clears, blocks_before_clears):
-    """Score the resulting boards and the lines cleared on the way to them."""
-    h = heights(boards)
-    # Same height, hole and bumpiness costs as TetrisGame._rl_board_cost.
-    filled = blocks_before_clears - BOARD_WIDTH * clears
-    total_height = h.sum(axis=-1)
-    holes = total_height - filled
-    cost = .05 * (total_height + np.abs(np.diff(h)).sum(axis=-1)) + .5 * holes
-    return 2 * clears - cost
+def heuristic_scores(boards, clears, blocks_before_clears, previous_clears=0):
+    """Count removed cells cumulatively, but award bonuses per placement."""
+    filled = blocks_before_clears - BOARD_WIDTH * (previous_clears + clears)
+    return heuristic_score(heights(boards), filled, clears, previous_clears)
 
 
 def expectimax_scores(game, *, fast=False):
@@ -94,7 +89,7 @@ def expectimax_scores(game, *, fast=False):
         _, _, _, starts, spawn = placements(future)
         blocked = (first[0, :, None, :] & spawn).any(axis=-1)
         leaves, extra, overflow = drops(first[0], future)
-        scores = heuristic_scores(leaves, lines.T + extra, blocks + 8)
+        scores = heuristic_scores(leaves, extra, blocks + 8, previous_clears=lines.T)
         best = np.maximum.reduceat(np.where(overflow, -1000., scores), starts, axis=1)
         expected = np.where(blocked, -1000., best).mean(axis=1)
     if lost.all():

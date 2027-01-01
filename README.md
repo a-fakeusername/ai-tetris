@@ -21,9 +21,13 @@ npm install
 npm run dev
 ```
 
-Some models are default ran so check Dockerfile and remove from CMD. You need to manually train some models since they aren't shared
-
 Open http://localhost:5173 and switch **Current: player** to bot. Set `MODEL=RL` in `.env` for the server; training commands explicitly select RL. `MODE=DEV` enables Flask debug mode. A short run verifies the pipeline; it is not a trained expert.
+
+### Docker Compose
+
+From the repository root, run `docker compose up --build` and open http://localhost:8080. The backend uses CPU-only PyTorch and `requirements-server.txt`. Local training and notebooks use `requirements.txt`, which includes the server dependencies. BuildKit caches pip and npm downloads across builds.
+
+Checkpoints are local files. To change the browser's model list, update the paths in the backend Dockerfile's `CMD` and the corresponding `!` entries in `.dockerignore`, then rebuild. Only those checkpoints are packaged. The two heuristic bots work without checkpoint files.
 
 ## Environment and experiment choices
 
@@ -45,11 +49,19 @@ New training runs use uint8 boards instead of object arrays of color strings. Co
 
 ## Rewards
 
-Let `C(board) = .05 * sum(heights) + .5 * holes + .05 * adjacent_height_differences`.
+All RL reward modes and heuristic searches use the same per-placement bonus. Clearing 0, 1, 2, 3 or 4 lines earns **0, 1, 2.5, 4.5 or 8** respectively. Game points and level progression stay unchanged. Custom PyGAD weights still scale the bonus.
 
-* `--reward survival` (default): each nonterminal lock earns `1 + clip(C_before - C_after, -.5, .5)` plus `2 * cleared_lines`. A terminal decision earns `-5 + 2 * cleared_lines`. Intermediate primitive actions earn zero. Survival earns at least .5 per nonterminal lock, avoiding the previous incentive to die instead of accumulating negative board costs. This explicitly favors survival as well as clearing lines; it is not pure score optimization.
-* `--reward lines`: reward equals lines cleared. This is a sparse objective and a useful ablation; early training may produce almost entirely zero rewards.
-* `--reward potential`: lines plus `gamma * Phi(next) - Phi(current)`, with `Phi=-C`, and terminal Phi=0. This supplies dense feedback with the discounted potential telescoping property. `--gamma` is shared with the algorithm. Unlike survival shaping, this can give a positive terminal refund or small rewards while gravity advances; those are canceled in the discounted return, not extra survival bonuses. Truncations retain their potential for bootstrapping. Feature observations still hide board detail, so the fully observed policy-invariance argument does not directly apply to that approximation.
+Both teachers use [Yiyuan Lee's genetic algorithm board weights](https://codemyroad.wordpress.com/2013/04/14/tetris-ai-the-near-perfect-player/). They score the final board after clearing rows. One-piece lookahead adds the two placement bonuses separately, so two singles earn 2 and one double earns 2.5. Bumpiness is the sum of absolute differences between adjacent column heights.
+
+`score = sum(placement bonuses) - .510066 * total_height - .356630 * holes - .184483 * bumpiness`
+
+New RL runs default to `--reward heuristic`. Each nonterminal lock earns `1 + bonus + clip(D_before - D_after, -.5, .5)`, where `D = .15 * holes + .03 * bumpiness`. A terminal decision earns `-5 + bonus`. Intermediate primitive actions earn zero.
+
+Resumed models keep their saved reward mode and use the new bonuses for future transitions. Existing replay buffers retain their recorded rewards. The survival and potential modes use `C(board) = .05 * sum(heights) + .5 * holes + .05 * bumpiness`.
+
+* With `--reward survival`, each nonterminal lock earns `1 + bonus + clip(C_before - C_after, -.5, .5)`. A terminal decision earns `-5 + bonus`. Intermediate primitive actions earn zero.
+* With `--reward lines`, the reward is the placement bonus alone.
+* With `--reward potential`, the reward is `bonus + gamma * Phi(next) - Phi(current)`, with `Phi=-C` and terminal Phi=0. The algorithm and shaping share `--gamma`. Truncations retain their potential for bootstrapping. The discounted shaping terms telescope, including any terminal refund or small rewards while gravity advances. Feature observations still hide board detail, so the fully observed policy-invariance argument does not directly apply to that approximation.
 
 Reward totals are only comparable within the same reward/action/gamma configuration. Use held-out **lines and pieces** to compare different rewards. Drop-score bonuses also differ between primitive and placement play, so score alone is a poor cross-mode comparison.
 
@@ -99,6 +111,7 @@ This runs 30,000 imitation steps followed by 1,000,000 DQN steps. The same optio
 * By default the teacher plays its best move. The actor or DQN learns from all distinct placements using cross-entropy against `softmax(expectimax_scores / temperature)`. Equivalent action codes share one representative. The default `--pretrain-temperature 1.0` uses the original score scale. Lower values concentrate probability on stronger moves and higher values spread it more evenly.
 * For all four algorithms, `--pretrain-exploration 0.1` gives each pretraining decision a 10% chance of sampling uniformly from distinct unmasked placements, including the best move. The probability ranges from 0 to 1 and defaults to 0. The sampler uses its own seeded random stream. Softmax targets still come from expectimax, and online exploration settings stay unchanged.
 * Console agreement compares the model's top choice with the teacher's before each batch update, both cumulatively and since the previous report. This measures agreement on training states. The teacher stops at the handoff. DQN synchronizes its target network and keeps demonstrations out of replay. Its normal replay warmup still applies, so keep `--learning-starts` below the RL budget for short runs.
+* After training finishes, runs with pretraining display marginal accuracy before the RL plots unless you pass `--no-plot`. Each point shows teacher agreement since the previous report (`new_agreement`). Use a smaller `--log-interval` for more points.
 * Use a nonnegative integer for `--pretrain-steps`. After pretraining, the final RL rollout shortens to fit the RL budget, rounded up to a whole vector step (use one worker for exact counts). On resume, both budgets apply to the new invocation. Omit the flag to continue with pure RL.
 * `run.json` records both budgets. Evaluation, checkpoint timesteps, exploration schedules and RL logs count only RL steps. Search can take much longer per step than RL, especially without preview.
 
@@ -114,7 +127,7 @@ This works with both teachers and all four algorithms. It applies only to newly 
 python train.py --algorithm ppo --timesteps 10000000 --pretrain-steps 1000000 --pretrain-fast --name 12-30/ --no-plot
 ```
 
-Add `--pretrain-fast` (Python: `pretrain_fast=True`) to score only the board after placing the current piece and clearing lines. Each placement earns 2 points per cleared line, minus 0.05 per unit of total column height, 0.5 per hole and 0.05 per unit of adjacent height difference. The teacher skips all next-piece search, even with preview enabled. Omitting the flag keeps one-piece expectimax.
+Add `--pretrain-fast` (Python `pretrain_fast=True`) to apply the [heuristic score](#rewards) immediately after placing the current piece and clearing lines. The teacher skips all next-piece search, even with preview enabled. Omitting the flag keeps one-piece expectimax.
 
 This applies to PPO, A2C, DQN and new DQfD demonstrations. Temperature, exploration and online RL keep their existing behavior. Agreement is measured against the selected teacher. Automatic names include `_fast` immediately after the pretraining count when collecting new samples. The example writes `models/12-30/ppo_10M_pre1M_fast.zip` and `logs/12-30/ppo_10M_pre1M_fast/`. An explicit full run name still takes precedence.
 
@@ -206,7 +219,7 @@ cd frontend
 npm run build
 ```
 
-Tests cover seeded transitions, collision/line-clear behavior, numeric/object parity, hidden holes, primitive gravity and truncation, discounted potential telescoping, all 48 environment configurations, real parameter updates for all algorithms, save/reload/resume including DQN replay, subprocess workers, and Socket.IO checkpoint selection. Short training tests establish execution correctness, not convergence.
+Tests cover seeded transitions, collision/line-clear behavior, numeric/object parity, hidden holes, primitive gravity and truncation, discounted potential telescoping, all reward and observation combinations, real parameter updates for all algorithms, save/reload/resume including DQN replay, subprocess workers, and Socket.IO checkpoint selection. Short training tests verify execution. Assess convergence on longer runs.
 
 ### Measured smoke results (2026-11-23)
 

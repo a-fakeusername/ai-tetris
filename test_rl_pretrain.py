@@ -12,12 +12,49 @@ import torch
 
 from rl_algorithms import load_agent
 from rl_pretrain import (AgreementLog, BITS, drops, expectimax_action, expectimax_scores,
-                         placements, soft_targets, pretrain_action, exploration_schedule)
+                         placements, soft_targets, pretrain_action, exploration_schedule, heuristic_scores)
 from tetris_game import EnvConfig, PIECE_ORDER, TetrisGame, get_piece_info
 from train import format_steps, main, parse_args, run_paths, run_rl
 
 
+def reference_score(game, first_clear=0):
+    occupied = game.board != 0
+    h = np.where(occupied.any(axis=0), 20 - occupied.argmax(axis=0), 0)
+    holes = (np.maximum.accumulate(occupied, axis=0) & ~occupied).sum()
+    bonuses = [0, 1, 2.5, 4.5, 8]
+    return (bonuses[first_clear] + bonuses[game.lines_cleared - first_clear] - .510066 * h.sum()
+            - .356630 * holes - .184483 * np.abs(np.diff(h)).sum())
+
+
 class PretrainTests(unittest.TestCase):
+    def test_marginal_accuracy_plot(self):
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        with tempfile.TemporaryDirectory() as tmp, patch('train.display_stat_history'), \
+                patch('matplotlib.pyplot.show') as show:
+            self.addCleanup(plt.close, 'all')
+            options = dict(total_timesteps=8, n_envs=1, n_steps=8, batch_size=4, n_epochs=1,
+                           eval_interval=0, log_dir=tmp, output_file=str(Path(tmp) / 'model'),
+                           log_interval=5, pretrain_fast=True)
+            run_rl(**options, pretrain_steps=12)
+            show.assert_called_once()
+            with Path(tmp, 'pretraining.csv').open() as stream:
+                rows = list(csv.DictReader(stream))
+            line = plt.gca().lines[0]
+            np.testing.assert_array_equal(line.get_xdata(), [5, 10, 12])
+            np.testing.assert_allclose(line.get_ydata(), [float(r['new_agreement']) for r in rows])
+            show.reset_mock()
+            run_rl(**options, pretrain_steps=0)
+            run_rl(**options, pretrain_steps=12, plot=False)
+            show.assert_not_called()
+
+    def test_search_bonuses_are_per_drop(self):
+        empty = np.zeros((1, 10), dtype=np.int32)
+        self.assertEqual(heuristic_scores(empty, 2, 20)[0], 2.5)
+        self.assertEqual(heuristic_scores(empty, 1, 20, previous_clears=1)[0], 2)
+        self.assertEqual(heuristic_scores(empty, 4, 80, previous_clears=4)[0], 16)
+
     def test_agreement_windows(self):
         stream = io.StringIO()
         log = AgreementLog(stream, interval=3, total=7)
@@ -178,9 +215,7 @@ class PretrainTests(unittest.TestCase):
             for action in placements((piece,))[0]:
                 child = game.clone()
                 child.step(int(action))
-                occupied = child.board != 0
-                h = np.where(occupied.any(axis=0), 20 - occupied.argmax(axis=0), 0)
-                expected[action] = 2 * child.lines_cleared - child._rl_board_cost(child.board, h)
+                expected[action] = reference_score(child)
             np.testing.assert_allclose(scores, expected)
 
     def test_fast_name(self):
@@ -212,9 +247,7 @@ class PretrainTests(unittest.TestCase):
                     leaf = child.clone()
                     leaf.current_piece = get_piece_info(piece)
                     leaf.step(int(reply))
-                    h = (leaf.board != 0)
-                    heights = np.where(h.any(axis=0), 20 - h.argmax(axis=0), 0)
-                    values.append(2 * leaf.lines_cleared - leaf._rl_board_cost(leaf.board, heights))
+                    values.append(reference_score(leaf, child.lines_cleared))
                 best.append(max(values))
             scores.append(np.mean(best))
         self.assertAlmostEqual(scores[expectimax_action(game)], max(scores))

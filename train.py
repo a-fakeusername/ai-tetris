@@ -26,6 +26,28 @@ PLOT_POINTS = 1000  # Number of points to plot in the history
 # NEAT Hyperparameters
 GENERATIONS = 200
 
+
+def display_pretrain_accuracy(log_dir):
+    """Show teacher agreement for each reporting interval, including the last partial one."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    history = pd.read_csv(Path(log_dir) / 'pretraining.csv')
+    accuracy = history['new_agreement']
+    if not accuracy.notna().any():
+        print('Pretraining accuracy unavailable because no expert samples were logged.')
+        return
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(history['samples'], accuracy, marker='.', linewidth=1.5)
+    ax.set(title='Marginal pretraining accuracy', xlabel='Pretraining samples',
+           ylabel='Teacher agreement per interval', ylim=(0, 1))
+    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.grid(alpha=.25)
+    fig.tight_layout()
+    plt.show()
+
+
 def display_stat_history(log_dir=LOG_DIR):
     from stable_baselines3.common.results_plotter import load_results
     import matplotlib.pyplot as plt
@@ -101,7 +123,7 @@ def format_steps(steps):
 
 
 def run_paths(algorithm, total_timesteps, pretrain_steps, output_file=None, log_dir=None, *,
-              name=None, reward='survival', pretrain_temperature=1.0, pretrain_exploration=0.0,
+              name=None, reward='heuristic', pretrain_temperature=1.0, pretrain_exploration=0.0,
               pretrain_fast=False, pretrain_exploration_growing=False):
     """Give automatically named artifacts a shared, unused run name."""
     tag = '_pot' if reward == 'potential' else ''
@@ -365,6 +387,8 @@ def run_rl(env=None, model_file=None, output_file=None, *,
     else:
         print('Best and most recent evaluation results unavailable (evaluation disabled)')
     if plot:
+        if pretrain_steps:
+            display_pretrain_accuracy(log_dir)
         display_stat_history(log_dir)
     return model
 
@@ -537,7 +561,8 @@ def parse_args(argv=None):
     parser.add_argument('--algorithm', choices=['ppo', 'a2c', 'dqn', 'dqfd'], default=None)
     parser.add_argument('--observation', choices=['board', 'features'], default=None)
     parser.add_argument('--actions', choices=['placement', 'primitive'], default=None)
-    parser.add_argument('--reward', choices=['survival', 'lines', 'potential'], default=None)
+    parser.add_argument('--reward', choices=['heuristic', 'survival', 'lines', 'potential'],
+                        help='Defaults to heuristic for new runs or the saved reward when resuming')
     parser.add_argument('--preview', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--gamma', type=float, default=None)
     parser.add_argument('--max-steps', type=int, default=None)

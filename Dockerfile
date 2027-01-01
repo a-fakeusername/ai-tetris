@@ -1,22 +1,19 @@
-FROM python:3.12.10-slim AS base
-
+FROM python:3.12.10-slim
 WORKDIR /app
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Stage 2: Install dependencies
-FROM base AS builder
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Cache CPU inference separately from the web dependencies.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.0
+COPY requirements-server.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install -r requirements-server.txt && python -m pip check
 
-# Stage 3: Final application image
-FROM base AS runner
-# Copy installed packages from the 'builder' stage's site-packages
-COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
-# Copy your application code
+# .dockerignore limits this to server files and the selected checkpoints.
 COPY . .
-
 EXPOSE 5000
-
 CMD ["python", "server.py", "--models", \
       "models/12-30/ppo_long_temp0.1_best.zip", \
-      "models/12-30/ppo_long_temp0.5_best.zip", \
-      "models/ppo_10M_pre5M_temp0.5_best.zip"]
+      "models/12-30/ppo_long_temp0.1_explore0.1_best.zip", \
+      "models/1-1/ppo_10M_pre10M_fast_temp0.1_explore0.1.zip", \
+      "models/1-1/ppo_20M_pre20M_fast_temp0.1_explore0.1.zip"]

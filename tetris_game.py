@@ -21,10 +21,24 @@ PIECE_ORDER = ['I', 'O', 'T', 'S', 'Z', 'J', 'L']
 ROTATIONS = ['no_op', 'rotate', 'rotate_180', 'rotate_reverse']
 PIECE_INDEXES = {piece: i for i, piece in enumerate(PIECE_ORDER)}
 
+# Per-placement training and search bonuses, independent of game points.
+LINE_REWARDS = np.array([0., 1., 2.5, 4.5, 8.])
+
+
+# Yiyuan Lee's board weights, adapted to post-clear boards and nonlinear bonuses.
+# https://codemyroad.wordpress.com/2013/04/14/tetris-ai-the-near-perfect-player/
+def heuristic_score(heights, filled, cleared, previous_clears=0):
+    """Score the final board once and each drop's clears separately."""
+    height = heights.sum(axis=-1)
+    holes = height - filled
+    bumpiness = np.abs(np.diff(heights, axis=-1)).sum(axis=-1)
+    return (LINE_REWARDS[previous_clears] + LINE_REWARDS[cleared] - .510066 * height
+            - .356630 * holes - .184483 * bumpiness)
+
+
 # One RL decision places a piece, so survival cannot be farmed by waiting.
 RL_SURVIVAL_REWARD = 1.0
 RL_SHAPING_LIMIT = 0.5
-RL_LINE_REWARD = 2.0
 RL_TOP_OUT_PENALTY = 5.0
 
 HIGH_COL_THRESHOLD = .4 # Height threshold for high columns
@@ -37,10 +51,10 @@ REWARD_HISTORY = []
 
 @dataclass(frozen=True)
 class EnvConfig:
-    """Serialized with each model; defaults preserve existing PPO checkpoints."""
+    """Serialized with each model so resumed runs keep their reward settings."""
     observation: str = 'board'
     actions: str = 'placement'
-    reward: str = 'survival'
+    reward: str = 'heuristic'
     preview: bool = False
     gamma: float = .995
     max_steps: int = 0
@@ -49,7 +63,7 @@ class EnvConfig:
     def __post_init__(self):
         for name, choices in [('observation', ('board', 'features')),
                               ('actions', ('placement', 'primitive')),
-                              ('reward', ('survival', 'lines', 'potential'))]:
+                              ('reward', ('heuristic', 'survival', 'lines', 'potential'))]:
             if getattr(self, name) not in choices:
                 raise ValueError(f'{name} must be one of {choices}')
         if not 0 < self.gamma <= 1 or self.max_steps < 0:
@@ -267,7 +281,7 @@ class TetrisGame(gym.Env):
         super().__init__()
         self.sid = sid
         self.mode = 'player'
-        self.weights = list(weights) if weights is not None else [1/4, 1/2, 1/2, 4, 1/4, 1, 1/10, 1, 1, 1]
+        self.weights = list(weights) if weights is not None else None
         self.config = config if isinstance(config, EnvConfig) else EnvConfig(**(config or {}))
         self.model_type = MODEL_TYPE if model_type is None else model_type
         self.record_history = record_history
@@ -427,6 +441,8 @@ class TetrisGame(gym.Env):
         reward = 0
 
         if self.model_type == 'HEURISTIC':
+            if self.weights is None:
+                return float(heuristic_score(column_heights(self.board), np.count_nonzero(self.board), 0))
             # Negative reward for holes
             reward += -count_hole_score(self.board) * self.weights[0] - count_holes(self.board) * self.weights[1]
             # Negative reward for high columns
@@ -448,11 +464,13 @@ class TetrisGame(gym.Env):
 
         return reward
 
-    @staticmethod
-    def _rl_board_cost(board, heights):
+    def _rl_board_cost(self, board, heights):
         holes = int(heights.sum() - np.count_nonzero(board))
-        return (0.05 * float(heights.sum()) + 0.5 * holes
-                + 0.05 * float(np.abs(np.diff(heights)).sum()))
+        bumpiness = float(np.abs(np.diff(heights)).sum())
+        if self.config.reward == 'heuristic':
+            # Rounded board penalties derived from the original linear heuristic.
+            return .15 * holes + .03 * bumpiness
+        return .05 * float(heights.sum()) + .5 * holes + .05 * bumpiness
 
     def _step_rl(self, action, callback=None):
         """One placement per decision; no gravity ticks or horizontal move loops.
@@ -506,13 +524,14 @@ class TetrisGame(gym.Env):
                 improvement, -RL_SHAPING_LIMIT, RL_SHAPING_LIMIT))
         else:
             placement_reward = 0.0
-        reward = float(RL_LINE_REWARD * cleared + placement_reward)
+        line_reward = float(LINE_REWARDS[cleared])
+        reward = line_reward + placement_reward
         if self.config.reward == 'lines':
-            reward = float(cleared)
+            reward = line_reward
         elif self.config.reward == 'potential':
             # Phi = -cost. Terminal potential is zero; truncations bootstrap.
             new_cost = 0 if self.is_game_over else self._rl_board_cost(self.board, heights)
-            reward = float(cleared + old_cost - self.config.gamma * new_cost)
+            reward = float(line_reward + old_cost - self.config.gamma * new_cost)
         self.total_reward += reward
         self.elapsed_steps += 1
         self.truncated = bool(self.config.max_steps and self.elapsed_steps >= self.config.max_steps
@@ -615,23 +634,22 @@ class TetrisGame(gym.Env):
             if self.model_type == 'RL':
                 reward = -1000
             else:
-                reward = -10 * self.weights[5] # Large negative reward for game over
+                reward = -10 * self.weights[5] if self.weights is not None else -10
         
         heights = None
-        if self.model_type == 'HEURISTIC':
+        line_reward = float(LINE_REWARDS[self.lines_cleared - old_lines])
+        if self.model_type == 'HEURISTIC' and self.weights is None:
+            reward = -1000.0 if self.is_game_over else self.get_board_reward() + line_reward
+        elif self.model_type == 'HEURISTIC':
             reward += min((self.score - old_score) * self.weights[6] / 100, self.weights[7] * 10)  # Reward for score increase
-            reward += (self.lines_cleared - old_lines) ** 2 * self.weights[8] # Reward for lines cleared
+            reward += line_reward * self.weights[8]
             reward += 1 # Small reward for each tick survived
             reward += self.get_board_reward() * self.weights[9] # Add board heuristics
         else:
             # reward += max(self.score - max(300, old_score), 0) / 1000  # Reward for score increase
             # reward += (self.lines_cleared - old_lines) * 50 # Reward for lines cleared
 
-            lines_cleared = self.lines_cleared - old_lines
-            if lines_cleared == 1: reward += 1
-            elif lines_cleared == 2: reward += 4
-            elif lines_cleared == 3: reward += 9
-            elif lines_cleared == 4: reward += 20
+            reward += line_reward
 
             # reward += 1 # Small reward for each tick survived
             occupied = self.board != EMPTY_CELL

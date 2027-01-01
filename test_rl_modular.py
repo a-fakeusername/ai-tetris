@@ -21,7 +21,7 @@ class ModularTests(unittest.TestCase):
     def test_environment_combinations(self):
         for obs, actions, reward, preview in itertools.product(
                 ('board', 'features'), ('placement', 'primitive'),
-                ('survival', 'lines', 'potential'), (False, True)):
+                ('heuristic', 'survival', 'lines', 'potential'), (False, True)):
             with self.subTest(obs=obs, actions=actions, reward=reward, preview=preview):
                 config = EnvConfig(observation=obs, actions=actions, reward=reward,
                                    preview=preview, numeric_board=True, max_steps=40)
@@ -80,7 +80,7 @@ class ModularTests(unittest.TestCase):
             before = env.lines_cleared
             _, reward, done, _, _ = env.step(0)
             shaped += discount * reward
-            base += discount * (env.lines_cleared - before)
+            base += discount * [0, 1, 2.5, 4.5, 8][env.lines_cleared - before]
             discount *= env.config.gamma
             if done:
                 break

@@ -22,7 +22,8 @@ def checkpoint_spec(path):
     path = checkpoint_path(path)
     with ZipFile(path) as archive:
         data = json.loads(archive.read('data'))
-    spec = data.get('tetris_spec', {'version': 1, 'algorithm': 'ppo', 'env': EnvConfig().to_dict()})
+    spec = data.get('tetris_spec', {'version': 1, 'algorithm': 'ppo',
+                                    'env': EnvConfig(reward='survival').to_dict()})
     if spec.get('version') != 1 or spec.get('algorithm') not in ALGORITHMS:
         raise ValueError('Unsupported Tetris checkpoint metadata')
     EnvConfig(**spec['env'])

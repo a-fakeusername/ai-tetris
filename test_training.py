@@ -11,7 +11,7 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.env_checker import check_env
 
 from tetris_game import (
-    TetrisGame, TETROMINOES, clear_lines, column_heights, count_holes,
+    EnvConfig, TetrisGame, TETROMINOES, clear_lines, column_heights, count_holes,
     get_piece_info, is_valid_position,
 )
 from train import display_stat_history, run_rl
@@ -77,8 +77,42 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(np.count_nonzero(env.board), 0)
         self.assertGreater(np.count_nonzero(clone.board), 0)
 
-    def test_rollout_rewards(self):
+    def test_default_rewards(self):
+        teacher = TetrisGame(model_type='HEURISTIC', record_history=False)
+        teacher.current_piece = get_piece_info('O')
+        _, score, *_ = teacher.step([0, 5])
+        self.assertAlmostEqual(score, -.510066 * 4 - .184483 * 4)
+
         env = TetrisGame(seed=9, model_type='RL', record_history=False)
+        self.assertEqual(env.config.reward, 'heuristic')
+        env.board[-1, 0] = 1
+        env.current_piece = get_piece_info('I')
+        _, reward, *_ = env.step(0)
+        # Three new holes and one extra unit of bumpiness.
+        self.assertAlmostEqual(reward, 1 - .15 * 3 - .03)
+        env.reset()
+        env.board[-4:] = 1
+        env.board[-4:, 4] = 0
+        env.current_piece = get_piece_info('I')
+        _, reward, *_ = env.step(14)
+        self.assertAlmostEqual(reward, 1 + 8 + .03 * 8)
+
+    def test_line_bonuses_and_game_points(self):
+        env = TetrisGame(model_type='RL', config=EnvConfig(reward='lines'), record_history=False)
+        for count, bonus, points in [(0, 0, 0), (1, 1, 40), (2, 2.5, 100),
+                                     (3, 4.5, 300), (4, 8, 1200)]:
+            env.reset()
+            if count:
+                env.board[-count:] = 1
+                env.board[-count:, 4] = 0
+            env.current_piece = get_piece_info('I')
+            _, reward, *_ = env.step(14)
+            self.assertEqual(reward, bonus)
+            self.assertEqual(env.score, points)
+
+    def test_rollout_rewards(self):
+        env = TetrisGame(seed=9, model_type='RL', record_history=False,
+                         config=EnvConfig(reward='survival'))
         env.board[-4:] = '#00FFFF'
         env.board[-4:, 4] = 0
         env.current_piece = get_piece_info('I')
@@ -98,7 +132,8 @@ class TrainingTests(unittest.TestCase):
             obs, reward, done, truncated, info = env.step(int(rng.integers(40)))
             heights, holes = reference_features(env.board)
             improvement = old_cost - (.05 * heights.sum() + .5 * holes + .05 * np.abs(np.diff(heights)).sum())
-            expected = (-5 if done else 1 + np.clip(improvement, -.5, .5)) + 2 * (env.lines_cleared - before)
+            bonus = [0, 1, 2.5, 4.5, 8][env.lines_cleared - before]
+            expected = (-5 if done else 1 + np.clip(improvement, -.5, .5)) + bonus
             self.assertAlmostEqual(reward, expected)
             if not done:
                 self.assertGreaterEqual(reward, .5)

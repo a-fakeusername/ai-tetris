@@ -1,3 +1,13 @@
-__pycache__
-.venv
-frontend
+**
+!requirements-server.txt
+!server.py
+!tetris_game.py
+!rl_algorithms.py
+!rl_policy.py
+!rl_dqfd.py
+!rl_pretrain.py
+!best_weights.txt
+!models/12-30/ppo_long_temp0.1_best.zip
+!models/12-30/ppo_long_temp0.1_explore0.1_best.zip
+!models/1-1/ppo_10M_pre10M_fast_temp0.1_explore0.1.zip
+!models/1-1/ppo_20M_pre20M_fast_temp0.1_explore0.1.zip
