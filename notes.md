@@ -8,11 +8,14 @@ try learning on dqn and others
 Changed rewards for both heuristic and rl at this point.
 Notable changes: optimal teacher using genetic algorithm weights, superlinear line clear rewards
 
-![](images/ppo1-1.png)
+![](images/ppo_metric1-1.png)
 
 Results from new heuristics is not great. Could be due to new teacher or line clear rewards
 Nerfed line rewards from (1, 2.5, 4.5, 8) to (1, 2.2, 3.5, 5), temp0.1 might be too low now since values are larger.
 Needa finetune these rl weights
+
+lowk mid results
+Can try learning without board-shaping rewards, idea is that rl is simpler, but might be sparser to learn
 
 
 

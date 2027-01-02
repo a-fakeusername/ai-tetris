@@ -17,12 +17,11 @@ from tetris_game import EnvConfig, PIECE_ORDER, TetrisGame, get_piece_info
 from train import format_steps, main, parse_args, run_paths, run_rl
 
 
-def reference_score(game, first_clear=0):
+def reference_score(game):
     occupied = game.board != 0
     h = np.where(occupied.any(axis=0), 20 - occupied.argmax(axis=0), 0)
     holes = (np.maximum.accumulate(occupied, axis=0) & ~occupied).sum()
-    bonuses = [0, 1, 2.5, 4.5, 8]
-    return (bonuses[first_clear] + bonuses[game.lines_cleared - first_clear] - .510066 * h.sum()
+    return (.760666 * game.lines_cleared - .510066 * h.sum()
             - .356630 * holes - .184483 * np.abs(np.diff(h)).sum())
 
 
@@ -49,11 +48,12 @@ class PretrainTests(unittest.TestCase):
             run_rl(**options, pretrain_steps=12, plot=False)
             show.assert_not_called()
 
-    def test_search_bonuses_are_per_drop(self):
-        empty = np.zeros((1, 10), dtype=np.int32)
-        self.assertEqual(heuristic_scores(empty, 2, 20)[0], 2.5)
-        self.assertEqual(heuristic_scores(empty, 1, 20, previous_clears=1)[0], 2)
-        self.assertEqual(heuristic_scores(empty, 4, 80, previous_clears=4)[0], 16)
+    def test_teacher_line_weight_is_linear_and_independent_of_rl(self):
+        empty = np.zeros((9, 10), dtype=np.int32)
+        clears = np.arange(9)  # Up to two four-line clears in a search branch.
+        with patch('tetris_game.LINE_REWARDS', np.full(5, 999.)):
+            np.testing.assert_allclose(heuristic_scores(empty, clears, 10 * clears),
+                                       .760666 * clears)
 
     def test_agreement_windows(self):
         stream = io.StringIO()
@@ -247,7 +247,7 @@ class PretrainTests(unittest.TestCase):
                     leaf = child.clone()
                     leaf.current_piece = get_piece_info(piece)
                     leaf.step(int(reply))
-                    values.append(reference_score(leaf, child.lines_cleared))
+                    values.append(reference_score(leaf))
                 best.append(max(values))
             scores.append(np.mean(best))
         self.assertAlmostEqual(scores[expectimax_action(game)], max(scores))

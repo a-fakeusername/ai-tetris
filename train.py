@@ -1,7 +1,7 @@
 import argparse
 import json
 
-from tetris_game import TetrisGame, EnvConfig, SCORE_HISTORY, REWARD_HISTORY, NUM_WEIGHTS
+from tetris_game import TetrisGame, EnvConfig, SCORE_HISTORY, REWARD_HISTORY
 import pandas as pd
 import numpy as np
 import multiprocessing
@@ -477,82 +477,6 @@ def run_neat(config_file):
 
     display_stat_history(None)
 
-# -------------------- Genetic Algorithm on Heuristics (using PyGAD) --------------------
-
-def eval_pygad(ga_instance, weights, solution_idx):
-    env = TetrisGame(weights=weights, seed=rng.randrange(0, 1000000000), model_type='HEURISTIC')
-    # --- Run multiple episodes for more stable fitness ---
-    num_episodes = 5 # Average fitness over a few episodes
-    episode_rewards = []
-
-    for _ in range(num_episodes):
-        env.reset()
-        terminated = False
-        truncated = False
-        max_steps_per_episode = 500 # Adjust as needed for the environment
-
-        for _ in range(max_steps_per_episode):
-            action = env.heuristic_move()
-
-            # --- Step the environment ---
-            observation, reward, terminated, truncated, info = env.step(action)
-
-            if terminated or truncated:
-                break
-        episode_rewards.append(env.score)
-        SCORE_HISTORY.append(env.score)
-        REWARD_HISTORY.append(env.total_reward)
-    
-    env.close()
-    return np.median(episode_rewards)  # Return the average reward as fitness
-
-def print_pygad_generation(ga_instance):
-    print(f"Generation = {ga_instance.generations_completed}")
-
-    # Get fitness values of the last generation
-    last_gen_fitness = ga_instance.last_generation_fitness
-    if last_gen_fitness is not None and len(last_gen_fitness) > 0:
-        fitness_df = pd.DataFrame(last_gen_fitness, columns=['Fitness'])
-        print("Last Generation Fitness Stats:")
-        print(fitness_df.describe())
-    else:
-        print("No fitness data available for the last generation yet.")
-
-    print("------------------------------") # Separator
-
-def run_pygad():
-    import pygad
-    # PyGAD training on heuristic weights
-    # Configure the GA parameters
-    ga_instance = pygad.GA(num_generations=50,
-                           num_parents_mating=6,
-                           fitness_func=eval_pygad,
-                           sol_per_pop=30,
-                           num_genes=NUM_WEIGHTS,
-                           gene_type=float,
-                           mutation_type="adaptive",
-                           mutation_probability=[.1, .4],
-                           mutation_percent_genes=15,
-                           parent_selection_type="rank",
-                           keep_elitism=2,
-                           crossover_type="single_point",
-                           crossover_probability=0.9,
-                           initial_population=None,
-                           gene_space=[{"low": 0, "high": 2.0}] * NUM_WEIGHTS,
-                           on_generation=print_pygad_generation,
-                           save_best_solutions=True,
-                           )
-    # Run the GA
-    ga_instance.run()
-
-    index = np.argmax(ga_instance.best_solutions_fitness)
-    solution = ga_instance.best_solutions[index]
-
-    print("Best solution found: ", solution)
-    print("Fitness of the best solution: ", ga_instance.best_solutions_fitness[index])
-    with open("best_weights.txt", "w") as f:
-        f.write(" ".join(map(str, solution)))
-    display_stat_history(None)
 
 def parse_args(argv=None):
     """Parse command-line options for training a Tetris agent."""
@@ -634,7 +558,9 @@ def main(argv=None):
                eval_interval=args.eval_interval, eval_episodes=args.eval_episodes,
                eval_max_pieces=args.eval_max_pieces)
     else:
-        run_pygad()
+        from train_genetic import train
+        train(seed=args.seed, fast=args.pretrain_fast,
+              output=args.output_file or 'heuristic_weights.json')
 
 
 if __name__ == "__main__":

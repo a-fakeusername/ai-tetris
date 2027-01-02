@@ -1,0 +1,41 @@
+{
+  "weights": {
+    "lines": 0.0,
+    "height": -0.0,
+    "holes": -0.9749273846603582,
+    "bumpiness": -0.22252104785910476
+  },
+  "baseline_weights": {
+    "lines": 0.760666,
+    "height": -0.510066,
+    "holes": -0.35663,
+    "bumpiness": -0.184483
+  },
+  "settings": {
+    "fast": true,
+    "seed": 0,
+    "episodes": 15,
+    "validation_episodes": 10,
+    "max_pieces": 10000,
+    "generations": 100,
+    "population": 30
+  },
+  "training": {
+    "baseline_score": 846769.3333333334,
+    "winner_score": 8332888.0
+  },
+  "validation": {
+    "baseline": {
+      "mean_score": 1036478.0,
+      "mean_lines": 552.6,
+      "mean_pieces": 1415.4,
+      "capped": 0
+    },
+    "winner": {
+      "mean_score": 2949248.0,
+      "mean_lines": 732.7,
+      "mean_pieces": 1866.1,
+      "capped": 0
+    }
+  }
+}

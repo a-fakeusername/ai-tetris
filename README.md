@@ -1,6 +1,6 @@
 ﻿# Tetris reinforcement learning laboratory
 
-Train PPO, A2C, DQN or DQfD, compare reproducible evaluations, and watch any checkpoint in the Vue client. Existing 227-input/40-action PPO checkpoints still load. Legacy HEURISTIC/PyGAD and NEAT code is retained.
+Train PPO, A2C, DQN or DQfD, tune the heuristic teachers with PyGAD, compare reproducible evaluations, and watch any checkpoint in the Vue client. Existing 227-input/40-action PPO checkpoints still load. The legacy heuristic and NEAT code remain available.
 
 ## Quick start
 
@@ -47,13 +47,33 @@ New training runs use uint8 boards instead of object arrays of color strings. Co
 
 `--max-steps N` imposes an optional decision limit. Time limits return `truncated=True`, while top-out returns `terminated=True`, allowing SB3 to bootstrap correctly. Zero (default) disables the limit. Do not confuse primitive decision counts with placed pieces.
 
+## Tune the heuristic with PyGAD
+
+```powershell
+python train_genetic.py
+python train_genetic.py --fast --generations 20 --population 16 --episodes 8 --max-pieces 2000 --output fast_weights.json
+```
+
+The default run optimizes one-piece expectimax. Use `--fast` for immediate placements. Both use the pretraining simulator with independent uniform pieces, no preview, vertical drops, post-clear boards and level-dependent game scoring. The fitness is **mean game score** over the same seeded games for every candidate. Evolution starts with the published weights, nearby variations and random candidates. Candidates keep the published coefficient signs and vector length to preserve the approximate score scale for pretraining.
+
+By default, 12 candidates evolve for 10 generations with five games per candidate and a cap of 1,000 pieces per game. The trainer retains the published weights on a training tie. It compares the selected weights with the baseline on ten separate games and writes both results to `heuristic_weights.json`. Check the validation scores and cap counts before adopting a result. Increase `--max-pieces` when most games reach the cap. Use `--seed` to change the piece sequences and evolution seed.
+
+To use the saved weights for pretraining, evaluations and the two built-in server teachers, set this variable before starting Python in the same terminal.
+
+```powershell
+$env:TETRIS_HEURISTIC_WEIGHTS = 'heuristic_weights.json'
+python server.py models/ppo_best.zip
+```
+
+Unset it with `Remove-Item Env:TETRIS_HEURISTIC_WEIGHTS` to restore the published defaults on the next launch. Restart an existing notebook kernel after changing the setting. The separate legacy ten-weight `best_weights.txt` is untouched. The older `python train.py --model HEURISTIC` entry point forwards to the new trainer.
+
 ## Rewards
 
-All RL reward modes and heuristic searches use the same per-placement bonus. Clearing 0, 1, 2, 3 or 4 lines earns **0, 1, 2.5, 4.5 or 8** respectively. Game points and level progression stay unchanged. Custom PyGAD weights still scale the bonus.
+RL reward modes use the per-placement bonus in `LINE_REWARDS`. Custom PyGAD weights scale that bonus. Game points and level progression are separate.
 
-Both teachers use [Yiyuan Lee's genetic algorithm board weights](https://codemyroad.wordpress.com/2013/04/14/tetris-ai-the-near-perfect-player/). They score the final board after clearing rows. One-piece lookahead adds the two placement bonuses separately, so two singles earn 2 and one double earns 2.5. Bumpiness is the sum of absolute differences between adjacent column heights.
+Both teachers use [Yiyuan Lee's genetic algorithm weights](https://codemyroad.wordpress.com/2013/04/14/tetris-ai-the-near-perfect-player/) independently of RL bonuses. They score the final board after clearing rows. One-piece lookahead counts lines across both placements, so two singles and one double earn the same line bonus. Bumpiness is the sum of absolute differences between adjacent column heights.
 
-`score = sum(placement bonuses) - .510066 * total_height - .356630 * holes - .184483 * bumpiness`
+`score = .760666 * lines - .510066 * total_height - .356630 * holes - .184483 * bumpiness`
 
 New RL runs default to `--reward heuristic`. Each nonterminal lock earns `1 + bonus + clip(D_before - D_after, -.5, .5)`, where `D = .15 * holes + .03 * bumpiness`. A terminal decision earns `-5 + bonus`. Intermediate primitive actions earn zero.
 

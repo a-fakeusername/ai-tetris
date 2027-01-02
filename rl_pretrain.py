@@ -9,7 +9,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.type_aliases import TrainFreq
 
 from tetris_game import (BOARD_HEIGHT, BOARD_WIDTH, EMPTY_CELL, PIECE_ORDER,
-                         TETROMINOES, TetrisGame, get_piece_info, heuristic_score)
+                         TEACHER_WEIGHTS, TETROMINOES, TetrisGame, get_piece_info, heuristic_score)
 
 
 # Each column is an integer with bit zero at the floor. Batch all the children
@@ -69,13 +69,13 @@ def drops(columns, pieces):
     return boards, cleared, overflow
 
 
-def heuristic_scores(boards, clears, blocks_before_clears, previous_clears=0):
-    """Count removed cells cumulatively, but award bonuses per placement."""
-    filled = blocks_before_clears - BOARD_WIDTH * (previous_clears + clears)
-    return heuristic_score(heights(boards), filled, clears, previous_clears)
+def heuristic_scores(boards, clears, blocks_before_clears, weights=TEACHER_WEIGHTS):
+    """Apply the genetic algorithm weights to post-clear boards and cumulative lines."""
+    filled = blocks_before_clears - BOARD_WIDTH * clears
+    return heuristic_score(heights(boards), filled, clears, weights)
 
 
-def expectimax_scores(game, *, fast=False):
+def expectimax_scores(game, *, fast=False, weights=TEACHER_WEIGHTS):
     """Score distinct drops, optionally stopping after the current piece."""
     current = (game.current_piece['type'],)
     occupied = game.board != EMPTY_CELL
@@ -83,13 +83,13 @@ def expectimax_scores(game, *, fast=False):
     blocks = np.count_nonzero(occupied)
     first, lines, lost = drops(columns[None], current)
     if fast:
-        expected = heuristic_scores(first[0], lines[0], blocks + 4)
+        expected = heuristic_scores(first[0], lines[0], blocks + 4, weights)
     else:
         future = (game.next_piece,) if game.config.preview else tuple(PIECE_ORDER)
         _, _, _, starts, spawn = placements(future)
         blocked = (first[0, :, None, :] & spawn).any(axis=-1)
         leaves, extra, overflow = drops(first[0], future)
-        scores = heuristic_scores(leaves, extra, blocks + 8, previous_clears=lines.T)
+        scores = heuristic_scores(leaves, lines.T + extra, blocks + 8, weights)
         best = np.maximum.reduceat(np.where(overflow, -1000., scores), starts, axis=1)
         expected = np.where(blocked, -1000., best).mean(axis=1)
     if lost.all():
@@ -102,8 +102,8 @@ def expectimax_scores(game, *, fast=False):
     return values
 
 
-def expectimax_action(game, *, fast=False):
-    return int(expectimax_scores(game, fast=fast).argmax())
+def expectimax_action(game, *, fast=False, weights=TEACHER_WEIGHTS):
+    return int(expectimax_scores(game, fast=fast, weights=weights).argmax())
 
 
 def exploration_schedule(steps, exploration, growing):
